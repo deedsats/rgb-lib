@@ -421,7 +421,7 @@ pub enum TransferStatus {
     /// Waiting for the transfer transaction to be broadcasted
     #[sea_orm(num_value = 7)]
     WaitingBroadcast = 7,
-    /// Waiting for the transfer transaction to reach the required number of confirmations
+    /// Waiting for the transaction to confirm, including retrying a received signed transaction
     #[sea_orm(num_value = 2)]
     WaitingConfirmations = 2,
     /// Settled transfer, this status is final

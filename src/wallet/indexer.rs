@@ -378,6 +378,41 @@ impl Indexer {
         })
     }
 
+    pub(crate) fn get_tx(&self, txid: &str) -> Result<Option<BdkTransaction>, Error> {
+        #[cfg(test)]
+        if let Some((tx, _)) = mock_chain_tx(txid) {
+            return Ok(Some(tx));
+        }
+        let txid = Txid::from_str(txid).unwrap();
+        match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(client) => match client.get_raw_transaction(&txid, None) {
+                Ok(tx) => Ok(Some(tx)),
+                Err(BitcoindRpcError::JsonRpc(BitcoindJsonRpcError::Rpc(e)))
+                    if e.code == BITCOIND_RPC_INVALID_ADDRESS_OR_KEY =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(IndexerError::from(e).into()),
+            },
+            #[cfg(feature = "electrum")]
+            Indexer::Electrum(client) => match client.inner.transaction_get(&txid) {
+                Ok(tx) => Ok(Some(tx)),
+                Err(e)
+                    if e.to_string()
+                        .contains("No such mempool or blockchain transaction") =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(IndexerError::from(e).into()),
+            },
+            #[cfg(feature = "esplora")]
+            Indexer::Esplora(client) => client
+                .get_tx(&txid)
+                .map_err(|e| IndexerError::from(e).into()),
+        }
+    }
+
     /// Whether the output at `outpoint` has been spent by a confirmed TX. The output of a TX that
     /// isn't confirmed, or doesn't exist, hasn't.
     pub(crate) fn output_spent_on_chain(&self, outpoint: &BdkOutPoint) -> Result<bool, Error> {

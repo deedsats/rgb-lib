@@ -667,8 +667,7 @@ fn pending_incoming_past_u64() {
         500
     ));
 
-    // the second transfer, whose TX double-spends the first one and can never confirm, fails once
-    // its operation has expired, which the refresh reports
+    // The second transfer fails once the confirmed first TX proves its conflicting TX cannot confirm
     let deadline = expiration + i64::from(retention_grace) + i64::from(confirmation_margin);
     let timeout = std::cmp::max(deadline + 30 - now().unix_timestamp(), 30) as u8;
     assert!(wait_for_function(

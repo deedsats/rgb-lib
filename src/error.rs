@@ -90,6 +90,15 @@ pub enum Error {
         details: String,
     },
 
+    /// A receive cannot be refused because its ACK is already recorded on the sender proxy
+    #[error(
+        "Cannot refuse transfer {transfer_id}: an ACK is already recorded; manual recovery required"
+    )]
+    CannotRefuseAckedTransfer {
+        /// Proxy transfer ID
+        transfer_id: String,
+    },
+
     /// The address passed to a witness receive cannot be reused
     #[error("Cannot reuse address: {details}")]
     CannotReuseAddress {

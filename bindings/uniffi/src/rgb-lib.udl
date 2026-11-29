@@ -45,6 +45,7 @@ interface RgbLibError {
   CannotLinkToItself();
   CannotProvideOutOfBandAck(string details);
   CannotProvideOutOfBandConsignment(string details);
+  CannotRefuseAckedTransfer(string transfer_id);
   CannotReuseAddress(string details);
   CannotUseSchemaOnMainnet(AssetSchema asset_schema);
   ConsignmentRejected(sequence<string> opouts);

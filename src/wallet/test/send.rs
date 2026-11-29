@@ -2930,12 +2930,17 @@ fn invalid_ack_signature_fails_once_expired() {
     assert!(refresh_res[&batch_transfer_idx].failure.is_none());
     assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Failed));
 
-    // recipient 1 polls again: the proxy reports the operation expired and its transfer fails too
-    rcv_party_1.wait_for_transfer_status_recipient(
-        None,
-        &receive_data_1.recipient_id,
-        TransferStatus::Failed,
+    // The receiver's ACK remains binding even after the sender failed its own operation
+    let refreshed = rcv_party_1.refresh_result(None, &[]).unwrap();
+    assert!(
+        refreshed[&receive_data_1.batch_transfer_idx]
+            .updated_status
+            .is_none()
     );
+    assert!(rcv_party_1.check_test_transfer_status_recipient(
+        &receive_data_1.recipient_id,
+        TransferStatus::WaitingBroadcast
+    ));
 }
 
 #[cfg(feature = "electrum")]
@@ -3164,7 +3169,7 @@ fn link_right_on_wallet_utxo() {
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
-fn recipient_operation_expired() {
+fn recipient_ack_survives_operation_expiry() {
     initialize();
 
     let amount: u64 = 66;
@@ -3219,12 +3224,22 @@ fn recipient_operation_expired() {
     let sleep_secs = std::cmp::max(expiration as i64 - now().unix_timestamp() + 2, 0) as u64;
     std::thread::sleep(Duration::from_secs(sleep_secs));
 
-    // recipient 1 polls again: the proxy reports the operation expired (-105) and the transfer fails
-    rcv_party_1.wait_for_transfer_status_recipient(
-        None,
-        &receive_data_1.recipient_id,
-        TransferStatus::Failed,
+    // The proxy reports operation expiry (-105), while the ACKed receive stays pending
+    let refreshed = rcv_party_1.refresh_result(None, &[]).unwrap();
+    assert!(
+        refreshed[&receive_data_1.batch_transfer_idx]
+            .updated_status
+            .is_none()
     );
+    assert!(
+        refreshed[&receive_data_1.batch_transfer_idx]
+            .failure
+            .is_none()
+    );
+    assert!(rcv_party_1.check_test_transfer_status_recipient(
+        &receive_data_1.recipient_id,
+        TransferStatus::WaitingBroadcast
+    ));
 }
 
 #[cfg(feature = "electrum")]
@@ -11666,14 +11681,12 @@ fn recipient_nacks_short_retention_grace() {
     party.wait_for_transfer_status_sender(Some(&asset.asset_id), &txid, TransferStatus::Failed);
 }
 
-/// A recipient that ACKed a batch transfer without obtaining the TX keeps posting its ACK and, if no
-/// definite answer is obtained, fails the transfer only once the broadcast deadline (the operation
-/// `expires_at` returned by `ack.post` plus the sender proxy retention grace) and the confirmation
-/// margin have passed (`v1.0-changes-spec.md` 6.4).
+/// A recipient that ACKed without obtaining the TX remains pending beyond its deadline,
+/// including while the sender proxy is unavailable.
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
-fn recipient_waits_broadcast_deadline() {
+fn recipient_keeps_acked_receive_past_broadcast_deadline() {
     initialize();
 
     let amount: u64 = 66;
@@ -11763,22 +11776,24 @@ fn recipient_waits_broadcast_deadline() {
         TransferStatus::WaitingBroadcast
     ));
 
-    // past the broadcast deadline plus the confirmation margin the TX is not on-chain, so the
-    // transfer is failed
+    // Expiry cannot undo the ACK, even though the proxy remains unavailable
     sleep_until(deadline + i64::from(confirmation_margin) + 2);
     let refresh_res = rcv_party_1.refresh_result(None, &[]).unwrap();
     let refreshed = &refresh_res[&receive_data_1.batch_transfer_idx];
-    assert!(refreshed.failure.is_none());
-    assert_eq!(refreshed.updated_status, Some(TransferStatus::Failed));
+    assert_matches!(refreshed.failure, Some(Error::Proxy { .. }));
+    assert!(refreshed.updated_status.is_none());
+    assert_matches!(
+        rcv_party_1.fail_transfers(Some(receive_data_1.batch_transfer_idx), false, false),
+        Err(Error::CannotFailBatchTransfer)
+    );
+    assert!(!rcv_party_1.fail_transfers_all());
 }
 
-/// A recipient whose released TX is not confirmed by the broadcast deadline plus the confirmation
-/// margin fails the transfer (`v1.0-changes-spec.md` 6.4). Mining is stopped, as the TX must not
-/// get confirmed.
+/// A saved signed TX remains tracked past its broadcast deadline and can settle later.
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
-fn recipient_fails_unconfirmed_past_deadline() {
+fn recipient_keeps_released_tx_past_deadline() {
     initialize();
 
     let amount: u64 = 66;
@@ -11840,8 +11855,7 @@ fn recipient_fails_unconfirmed_past_deadline() {
             .is_none()
     );
 
-    // the TX is never mined: past the broadcast deadline plus the confirmation margin the
-    // transfer is failed
+    // The deadline cannot invalidate the saved TX while mining is stopped
     let sleep_secs = std::cmp::max(
         deadline + i64::from(confirmation_margin) + 2 - now().unix_timestamp(),
         0,
@@ -11850,7 +11864,24 @@ fn recipient_fails_unconfirmed_past_deadline() {
     let refresh_res = rcv_party.refresh_result(None, &[]).unwrap();
     let refreshed = &refresh_res[&receive_data.batch_transfer_idx];
     assert!(refreshed.failure.is_none());
-    assert_eq!(refreshed.updated_status, Some(TransferStatus::Failed));
+    assert!(refreshed.updated_status.is_none());
+    assert!(rcv_party.check_test_transfer_status_recipient(
+        &receive_data.recipient_id,
+        TransferStatus::WaitingConfirmations
+    ));
+    assert_matches!(
+        rcv_party.fail_transfers(Some(receive_data.batch_transfer_idx), false, false),
+        Err(Error::CannotFailBatchTransfer)
+    );
+
+    drop(_guard);
+    mine(false);
+    rcv_party.wait_for_transfer_status_recipient(
+        Some(&asset.asset_id),
+        &receive_data.recipient_id,
+        TransferStatus::Settled,
+    );
+    assert_eq!(rcv_party.get_asset_balance(&asset.asset_id).settled, amount);
 }
 
 /// The operation `expires_at` an `ack.post` returns comes from the sender proxy, which the sender
@@ -11916,9 +11947,7 @@ fn hostile_sender_proxy_expiration() {
         TransferStatus::WaitingConfirmations
     ));
 
-    // a further refresh checks the broadcast deadline of the TX, not confirmed yet, against the
-    // confirmation margin: saving the expiration the sender proxy returned as the deadline would
-    // make that check overflow, here and on every later refresh
+    // The hostile expiration does not prevent further refreshes of the accepted receive
     let refresh_res = rcv_party.refresh_result(None, &[]).unwrap();
     let refreshed = &refresh_res[&receive_data.batch_transfer_idx];
     assert!(refreshed.failure.is_none());
@@ -11934,15 +11963,11 @@ fn hostile_sender_proxy_expiration() {
     assert_eq!(batch_transfer.broadcast_deadline, None);
 }
 
-/// A recipient that ACKed a transfer whose sender proxy returned a hostile operation expiration
-/// saves no broadcast deadline for it (see `hostile_sender_proxy_expiration`), so it keeps polling
-/// the sender proxy and fails the transfer once the proxy reports the operation expired, as the
-/// TX can then no longer be released (`v1.0-changes-spec.md` 6.4). Recipient 2 never responds, so
-/// the TX is never released and recipient 1 keeps waiting for it.
+/// An ACKed receive with no usable proxy deadline stays pending when the operation expires.
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
-fn hostile_sender_proxy_expiration_can_be_failed() {
+fn hostile_sender_proxy_expiration_keeps_acked_receive_pending() {
     initialize();
 
     let amount: u64 = 66;
@@ -12021,13 +12046,21 @@ fn hostile_sender_proxy_expiration_can_be_failed() {
         TransferStatus::WaitingBroadcast
     ));
 
-    // past the operation expiration the sender proxy reports it and the transfer is failed
+    // The proxy reports expiry, but that cannot revoke the receiver's ACK
     let sleep_secs = std::cmp::max(expiration + 2 - now().unix_timestamp(), 0) as u64;
     std::thread::sleep(Duration::from_secs(sleep_secs));
     let refresh_res = rcv_party_1.refresh_result(None, &[]).unwrap();
     let refreshed = &refresh_res[&receive_data_1.batch_transfer_idx];
     assert!(refreshed.failure.is_none());
-    assert_eq!(refreshed.updated_status, Some(TransferStatus::Failed));
+    assert!(refreshed.updated_status.is_none());
+    assert!(rcv_party_1.check_test_transfer_status_recipient(
+        &receive_data_1.recipient_id,
+        TransferStatus::WaitingBroadcast
+    ));
+    assert_matches!(
+        rcv_party_1.fail_transfers(Some(receive_data_1.batch_transfer_idx), false, false),
+        Err(Error::CannotFailBatchTransfer)
+    );
 }
 
 /// A draining proxy refuses the calls starting a new transfer (`-115`): the consignment is posted

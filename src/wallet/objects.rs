@@ -2286,7 +2286,8 @@ pub enum TryFailBatchTransferOutcome {
     Failed,
     Refreshed,
     /// the transfer was not failed: the released signed TX could not be revoked (ack.clean
-    /// denied), or the sender proxy no longer knows the operation and it has not expired yet
+    /// denied), the sender proxy no longer knows the operation and it has not expired yet,
+    /// or an incoming transfer cannot be refused because its ACK is already recorded
     Denied,
 }
 
