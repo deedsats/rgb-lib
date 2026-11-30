@@ -1939,6 +1939,9 @@ impl MultisigWallet {
     /// If the operation is found, it is processed and the operation info is returned.
     /// If the operation isn't found (i.e. the cosigner is already in sync), None is returned.
     ///
+    /// After an interrupted operation, call this again to retry local processing with the PSBT
+    /// and operation data stored on the hub.
+    ///
     /// A send or receive operation created with the previous proxy protocol, which is
     /// not backward compatible, cannot be processed: [`Error::MultisigLegacyOperation`] is
     /// returned and the sync does not move past it, as the group must be drained with the

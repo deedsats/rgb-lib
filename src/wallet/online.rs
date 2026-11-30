@@ -1099,6 +1099,33 @@ pub trait WalletOnline: WalletOffline {
         if batch_transfer.incoming && self.is_mint(batch_transfer, db_data)? {
             return Ok(TryFailBatchTransferOutcome::Denied);
         }
+        // A crash after broadcast leaves Initiated. Only *_end can finish operation-specific
+        // updates (e.g. inflation supply), so leave it available for retry.
+        if !batch_transfer.incoming
+            && batch_transfer.status == TransferStatus::Initiated
+            && let Some(txid) = &batch_transfer.txid
+        {
+            match self.indexer().get_tx_confirmations(txid) {
+                Ok(Some(_)) => {
+                    info!(
+                        self.logger(),
+                        "TX {txid} of an initiated operation found on-chain, retry its end instead of failing it"
+                    );
+                    return Ok(TryFailBatchTransferOutcome::Denied);
+                }
+                Ok(None) => {}
+                // Only the bulk expiration sweep currently passes revoke_released = false.
+                Err(e) if !revoke_released => {
+                    warn!(
+                        self.logger(),
+                        "Cannot check TX {txid}, skipping expired batch {}: {e}",
+                        batch_transfer.idx
+                    );
+                    return Ok(TryFailBatchTransferOutcome::Denied);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         // the status didn't change: before failing an outgoing transfer make sure its TX is not
         // on-chain already (a recipient holding the TX may have broadcast it), in which case the
         // transfer progresses instead
@@ -1135,13 +1162,12 @@ pub trait WalletOnline: WalletOffline {
                 // the TX was already released to a recipient, who may still broadcast it: deny
                 CleanAckOutcome::Released => return Ok(TryFailBatchTransferOutcome::Denied),
                 // the proxy no longer knows the operation (e.g. it dropped its data), so whether
-                // the TX was released cannot be known. Only an operation that completed send_end
-                // had a signed TX registered: as recommended by v1.0-changes-spec.md 6.2, it is
-                // failed only once its broadcast deadline (expiration plus the proxy retention
-                // grace) has passed on the proxy's clock too, since until then the proxy may
-                // recover the operation (e.g. from a backup) and hand out the TX, while recipients
-                // that obtained the TX have time to broadcast it, which the chain check above
-                // detects. The residual risk of a TX broadcast after that is accepted
+                // the TX was released cannot be known. Per v1.0-changes-spec.md 6.2, a
+                // WaitingCounterparty operation is failed only once its broadcast deadline
+                // (expiration plus the proxy retention grace) has passed on the proxy's clock too.
+                // Until then the proxy may recover the operation (e.g. from a backup) and hand out
+                // the TX, while recipients that obtained it have time to broadcast it, which the
+                // chain check above detects. The residual risk of a later broadcast is accepted
                 CleanAckOutcome::Unknown
                     if batch_transfer.status == TransferStatus::WaitingCounterparty =>
                 {
@@ -1157,9 +1183,9 @@ pub trait WalletOnline: WalletOffline {
                         "Failing an operation unknown to the sender proxy past its broadcast deadline: its TX can still be broadcast if it was released before the proxy lost the operation"
                     );
                 }
-                // an operation that didn't complete send_end (still Initiated) never had a signed
-                // TX registered, so the proxy is expected not to know it and nothing can have
-                // been released
+                // TODO: a rolled-back send_end may have released a TX not yet on-chain.
+                // This arm can fail it if the proxy lost the operation; the expiration sweep
+                // can also fail it because it skips ack.clean.
                 CleanAckOutcome::Unknown => {}
             }
         }
@@ -6366,7 +6392,7 @@ pub trait WalletOnline: WalletOffline {
     #[allow(clippy::too_many_arguments)]
     fn post_transfer_data(
         &self,
-        recipients: &mut Vec<LocalRecipient>,
+        recipients: &mut [LocalRecipient],
         asset_transfer_dir: PathBuf,
         medias: HashSet<Media>,
         sender_sk: &ed25519_dalek::SigningKey,
@@ -7781,6 +7807,15 @@ pub trait WalletOnline: WalletOffline {
             return Err(Error::WrongOperation { txid });
         }
 
+        // Hub executions may be late; saved signed data identifies local retries.
+        let check_chain = self
+            .online_data()
+            .as_ref()
+            .is_some_and(|online| online.hub_client.is_some())
+            || transfer_dir.join(SIGNED_TX_FILE).try_exists()?
+            || transfer_dir.join(SIGNED_PSBT_FILE).try_exists()?;
+        let tx_on_chain = check_chain && self.indexer().get_tx_confirmations(&txid)?.is_some();
+
         // extract the signed transaction (needed for its hash and, for donations, to embed it)
         let tx = signed_psbt
             .clone()
@@ -7839,7 +7874,7 @@ pub trait WalletOnline: WalletOffline {
         // whether the operation was registered earlier and has expired since, so there is nothing
         // left to post
         let mut operation_expired = false;
-        if !info_contents.donation && has_proxy_recipients {
+        if !tx_on_chain && !info_contents.donation && has_proxy_recipients {
             let mut transfer_data: HashMap<String, AckTransferData> = HashMap::new();
             for (asset_id, info_asset) in &info_contents.transfers {
                 let consignment_hash = consignment_hashes[asset_id].clone();
@@ -7928,8 +7963,8 @@ pub trait WalletOnline: WalletOffline {
             }
         }
 
-        // an expired operation can no longer progress, so its consignments are not posted
-        if !operation_expired {
+        // Donations still need consignment delivery if a recipient already broadcast the TX.
+        if !operation_expired && (!tx_on_chain || info_contents.donation) {
             let mut medias = None;
             let mut tokens = None;
             let mut token_medias = None;
@@ -7957,21 +7992,32 @@ pub trait WalletOnline: WalletOffline {
                 // post consignment(s) and optional media(s)
                 let asset_transfer_dir = self.get_asset_transfer_dir(&transfer_dir, asset_id);
                 let consignment_hash = consignment_hashes[asset_id].clone();
-                self.post_transfer_data(
-                    &mut info_contents_asset.recipients,
-                    asset_transfer_dir,
-                    self.get_asset_medias(txn, asset.media_idx, token)?,
-                    &sender_sk,
-                    &sender_pubkey_hex,
-                    sender_transport_endpoint.as_deref(),
-                    &consignment_hash,
-                    batch,
-                )?;
+                let medias = self.get_asset_medias(txn, asset.media_idx, token)?;
+                for recipient in &mut info_contents_asset.recipients {
+                    let result = self.post_transfer_data(
+                        std::slice::from_mut(recipient),
+                        asset_transfer_dir.clone(),
+                        medias.clone(),
+                        &sender_sk,
+                        &sender_pubkey_hex,
+                        sender_transport_endpoint.as_deref(),
+                        &consignment_hash,
+                        batch,
+                    );
+                    match result {
+                        Err(e) if tx_on_chain && info_contents.donation => warn!(
+                            self.logger(),
+                            "Donation TX {txid} is already on-chain; consignment post failed for recipient {} of asset {asset_id}: {e}",
+                            recipient.recipient_id
+                        ),
+                        result => result?,
+                    }
+                }
             }
         }
 
-        let sync_tte_used = true;
-        let batch_transfer_idx = if info_contents.donation {
+        let sync_tte_used = !tx_on_chain || info_contents.donation;
+        let batch_transfer_idx = if info_contents.donation || tx_on_chain {
             self.finalize_transfer_end(
                 txn,
                 txid.clone(),
@@ -8980,6 +9026,12 @@ pub trait RgbWalletOpsOnline: RgbWalletOpsOffline + WalletOnline {
     /// An outgoing transfer is considered expired only once its expiration has passed on the
     /// sender proxy's clock as well (a fixed clock skew margin is added), as the proxy may release
     /// its TX until then.
+    ///
+    /// An outgoing [`TransferStatus::Initiated`] operation whose TX is on-chain (mempool included)
+    /// cannot be failed. Retry its `_end` with the original signed PSBT to finish local updates;
+    /// `refresh` does not complete Initiated operations.
+    /// During a bulk sweep, a failed lookup of an Initiated TX is logged and leaves that batch
+    /// pending; an explicit failure request returns the lookup error.
     ///
     /// A mint, either sent and not ended yet or received and checked (see
     /// [`get_received_mint`](RgbWalletOpsOffline::get_received_mint)), doesn't expire by a

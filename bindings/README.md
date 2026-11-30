@@ -4,6 +4,14 @@ Bindings for other languages are generated using either [uniffi] or [c-ffi].
 
 See each project's documentation for more details.
 
+Keep each signed PSBT until its `send_end`, `inflate_end`, `burn_end`, `link_end`,
+or `mint_end` call succeeds; retry that call after an interruption. If the signed
+PSBT is lost, re-sign the unsigned file at `Transfer.psbt_path`. An on-chain
+non-donation send completes without proxies; otherwise a registered send needs
+the original signed TX bytes. On-chain donation retries attempt every recipient
+and complete locally even if delivery fails, logging each failure. For multisig,
+retry `sync_with_hub` to process the operation using its hub-stored PSBT and data.
+
 ## Official
 
 These are the officially supported languages:

@@ -157,19 +157,25 @@ impl WalletOnline for Wallet {
             .map(|u| u.outpoint().to_string())
             .collect();
         let db_utxos: HashSet<String> = HashSet::from_iter(db_utxos);
-        // the TX of an outgoing transfer waiting for the counterparty may have been broadcast by
-        // a recipient, which leaves its inputs unspent in the DB until the next refresh
-        let waiting_counterparty_txids: HashSet<String> = txn
+        // Recipient broadcasts and interrupted *_end calls can leave inputs unspent in the DB
+        // until refresh or a retry of *_end.
+        let pending_outgoing_txids: HashSet<String> = txn
             .iter_batch_transfers()?
             .into_iter()
-            .filter(|bt| !bt.incoming && bt.status == TransferStatus::WaitingCounterparty)
+            .filter(|bt| {
+                !bt.incoming
+                    && matches!(
+                        bt.status,
+                        TransferStatus::Initiated | TransferStatus::WaitingCounterparty
+                    )
+            })
             .filter_map(|bt| bt.txid)
             .collect();
         let spent_by_own_transfers: HashSet<String> = self
             .bdk_wallet()
             .transactions()
             .filter(|wallet_tx| {
-                waiting_counterparty_txids.contains(&wallet_tx.tx_node.txid.to_string())
+                pending_outgoing_txids.contains(&wallet_tx.tx_node.txid.to_string())
             })
             .flat_map(|wallet_tx| {
                 wallet_tx
@@ -1326,6 +1332,13 @@ impl Wallet {
     /// The provided PSBT, prepared with the [`send_begin`](Wallet::send_begin) function, needs to
     /// have already been signed.
     ///
+    /// Keep the signed PSBT until this method succeeds. After an interruption, retry with the
+    /// same signed PSBT to finish any uncommitted local updates.
+    /// If lost, re-sign the unsigned PSBT at [`Transfer::psbt_path`]. An on-chain non-donation
+    /// send completes without proxies; otherwise a registered send needs the original signed TX
+    /// bytes. On-chain donation retries attempt every recipient, log delivery failures, and
+    /// complete locally even if some consignments cannot be delivered.
+    ///
     /// This doesn't require the wallet to have private keys.
     ///
     /// Returns a [`OperationResult`].
@@ -1608,6 +1621,9 @@ impl Wallet {
     /// The provided PSBT, prepared with the [`inflate_begin`](Wallet::inflate_begin) function,
     /// needs to have already been signed.
     ///
+    /// After an interruption before commit, retry with the same signed PSBT to finish local
+    /// updates. If lost, re-sign the unsigned PSBT at [`Transfer::psbt_path`].
+    ///
     /// This doesn't require the wallet to have private keys.
     ///
     /// Returns a [`OperationResult`].
@@ -1740,6 +1756,9 @@ impl Wallet {
     /// A consignment proving the burn (with its full history) is also written to disk, at the
     /// `consignment_path` reported by [`list_transfers`](Wallet::list_transfers) for the burn
     /// operation, so that it can be handed to third parties that need to verify it.
+    ///
+    /// After an interruption before commit, retry with the same signed PSBT to finish local
+    /// updates. If lost, re-sign the unsigned PSBT at [`Transfer::psbt_path`].
     ///
     /// This doesn't require the wallet to have private keys.
     ///
@@ -1880,6 +1899,9 @@ impl Wallet {
     /// `consignment_path` reported by [`list_transfers`](Wallet::list_transfers) for the link
     /// operation, so that it can be handed to third parties that need to verify it.
     ///
+    /// After an interruption before commit, retry with the same signed PSBT to finish local
+    /// updates. If lost, re-sign the unsigned PSBT at [`Transfer::psbt_path`].
+    ///
     /// This doesn't require the wallet to have private keys.
     ///
     /// Returns a [`OperationResult`].
@@ -2015,6 +2037,9 @@ impl Wallet {
     /// Once the lock is confirmed, the known circulating supply of the asset (see
     /// [`AssetBFA::known_circulating_supply`]) is updated to the one accounted by the bridge
     /// contract, if it can be read.
+    ///
+    /// After an interruption before commit, retry with the same signed PSBT to finish local
+    /// updates. If lost, re-sign the unsigned PSBT at [`Transfer::psbt_path`].
     ///
     /// This doesn't require the wallet to have private keys.
     ///

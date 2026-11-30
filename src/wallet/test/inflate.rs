@@ -725,6 +725,102 @@ fn end_after_fail_or_end() {
     assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Settled));
 }
 
+/// A broadcast followed by a DB rollback leaves an Initiated inflation that can be recovered by
+/// reopening the wallet and retrying inflate_end, without failing it or skipping the supply update.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn end_after_broadcast_rollback() {
+    initialize();
+
+    let mut party = get_funded_party!();
+    let asset = party.issue_asset_ifa(Some(&[AMOUNT]), Some(&[AMOUNT_INFLATION]), None);
+    let inflation = 100;
+    let begin = party
+        .wallet
+        .inflate_begin(
+            party.online,
+            asset.asset_id.clone(),
+            vec![inflation],
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            false,
+        )
+        .unwrap();
+    let batch_transfer_idx = begin.batch_transfer_idx.unwrap();
+    let signed_psbt = party.wallet.sign_psbt(begin.psbt, None).unwrap();
+    let psbt = Psbt::from_str(&signed_psbt).unwrap();
+    let txid = psbt.unsigned_tx.compute_txid().to_string();
+    let reserved_count = party.db_reserved_txos().len();
+    assert!(reserved_count > 0);
+
+    // Simulate a crash after broadcast but before the transaction commits.
+    let guard = stop_mining();
+    let txn = party.wallet.database().begin_transaction().unwrap();
+    party.wallet.inflate_end_impl(&txn, &psbt).unwrap();
+    drop(txn);
+    assert!(wait_for_function(
+        || party
+            .wallet
+            .indexer()
+            .get_tx_confirmations(&txid)
+            .unwrap()
+            .is_some(),
+        10,
+        500,
+    ));
+    let wallet_data = party.wallet.get_wallet_data();
+    let keys = party.get_keys();
+    drop(party);
+
+    let mut party = offline_party!(Wallet::new(wallet_data, keys).unwrap());
+    let online = party.go_online(false, None);
+    let mut party = party!(party.wallet, online);
+
+    // Both a mempool TX and a confirmed TX prevent failure. Neither completes the inflation:
+    // only inflate_end can apply the operation-specific supply update.
+    let mut mining_guard = Some(guard);
+    for confirmed in [false, true] {
+        if confirmed {
+            drop(mining_guard.take());
+            mine(false);
+        }
+        assert_matches!(
+            party.fail_transfers(Some(batch_transfer_idx), false, false),
+            Err(Error::CannotFailBatchTransfer)
+        );
+        assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Initiated));
+        assert_eq!(party.db_reserved_txos().len(), reserved_count);
+        assert_eq!(
+            party
+                .get_asset_metadata(&asset.asset_id)
+                .known_circulating_supply,
+            AMOUNT
+        );
+    }
+    let result = party.inflate_end_result(&signed_psbt).unwrap();
+    assert_eq!(result.batch_transfer_idx, batch_transfer_idx);
+    assert_eq!(result.txid, txid);
+    assert_eq!(
+        party
+            .get_asset_metadata(&asset.asset_id)
+            .known_circulating_supply,
+        AMOUNT + inflation
+    );
+    party.wait_for_transfer_status_sender(None, &txid, TransferStatus::Settled);
+    assert_eq!(
+        party.get_asset_balance(&asset.asset_id).settled,
+        AMOUNT + inflation
+    );
+    let remaining_rights: u64 = party
+        .list_unspents(true)
+        .iter()
+        .flat_map(|u| &u.rgb_allocations)
+        .map(|a| a.assignment.inflation_amount())
+        .sum();
+    assert_eq!(remaining_rights, AMOUNT_INFLATION - inflation);
+}
+
 /// An inflation doesn't spend the inflation rights rejected by the asset's reject list: it selects
 /// other inputs to make up for them, failing if there aren't enough.
 #[cfg(feature = "electrum")]

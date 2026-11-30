@@ -296,6 +296,13 @@ impl Indexer {
 
     pub(crate) fn get_tx_confirmations(&self, txid: &str) -> Result<Option<u64>, Error> {
         #[cfg(test)]
+        if crate::wallet::test::MOCK_TX_CONFIRMATION_FAILURES.with_borrow(|ids| ids.contains(txid))
+        {
+            return Err(Error::Indexer {
+                details: s!("simulated transaction lookup timeout"),
+            });
+        }
+        #[cfg(test)]
         if let Some((_, height)) = mock_chain_tx(txid) {
             let tip = self.get_latest_block_height()?;
             return Ok(Some(u64::from(tip.saturating_sub(height) + 1)));

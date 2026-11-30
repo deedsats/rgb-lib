@@ -1027,6 +1027,81 @@ fn success() {
         &tx_type_final,
         &assets_final,
     );
+
+    // A late cosigner must finish an on-chain send without a local signed TX or live proxy.
+    let receive = singlesig_wlt.blind_receive();
+    let (mut proxy, forwarding) = failing_list_proxy(Arc::new(AtomicBool::new(false)));
+    let online = wlt_1.online();
+    let late_send = wlt_1
+        .multisig
+        .send_init(
+            online,
+            blind_recipient_map(&nia_asset_2.asset_id, &receive, Assignment::Fungible(10)),
+            false,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            format!("rpc://{}/json-rpc", proxy.host_with_port()),
+        )
+        .unwrap();
+    assert_eq!(late_send.operation_idx, op_counter_bump());
+    let txid = Psbt::from_str(&late_send.psbt)
+        .unwrap()
+        .unsigned_tx
+        .compute_txid()
+        .to_string();
+    let guard = stop_mining();
+    for wallet in [&mut wlt_1, &mut wlt_2, &mut wlt_3] {
+        wallet.sync_with_hub();
+        let signed = wallet.sign(&late_send.psbt);
+        wallet.respond_to_operation(late_send.operation_idx, RespondToOperation::Ack(signed));
+    }
+    singlesig_wlt.wait_for_refresh(None);
+    assert!(singlesig_wlt.check_test_transfer_status_recipient(
+        &receive.recipient_id,
+        TransferStatus::WaitingConfirmations,
+    ));
+    assert!(wait_for_function(
+        || wlt_4
+            .multisig
+            .indexer()
+            .get_tx_confirmations(&txid)
+            .unwrap()
+            .is_some(),
+        10,
+        500,
+    ));
+    assert!(
+        !wlt_4
+            .multisig
+            .get_transfer_dir(&txid)
+            .join("signed.tx")
+            .exists()
+    );
+    forwarding.remove();
+    let unavailable = proxy
+        .mock("POST", "/json-rpc")
+        .with_status(503)
+        .expect(0)
+        .create();
+    let completed = wlt_4.sync_with_hub();
+    assert_matches!(completed.operation, Operation::SendCompleted { .. });
+    assert_eq!(
+        wlt_4
+            .multisig
+            .get_local_last_processed_operation_idx()
+            .unwrap(),
+        late_send.operation_idx
+    );
+    unavailable.assert();
+    drop(guard);
+    mine(false);
+    wlt_4.wait_for_transfer_status_sender(
+        Some(&nia_asset_2.asset_id),
+        &txid,
+        TransferStatus::Settled,
+    );
+    assert_eq!(wlt_4.get_asset_balance(&nia_asset_2.asset_id).settled, 16);
 }
 
 #[cfg(feature = "electrum")]

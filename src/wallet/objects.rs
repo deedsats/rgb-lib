@@ -2275,9 +2275,8 @@ pub enum CleanAckOutcome {
     Revoked,
     /// the TX was already released to a recipient, who may still broadcast it
     Released,
-    /// the proxy doesn't know the operation: it was never registered (send_end not completed),
-    /// or the proxy lost it (e.g. it dropped its data), in which case whether the TX was
-    /// released cannot be known
+    /// the proxy doesn't know the operation: it was never registered or the proxy lost it
+    /// (e.g. it dropped its data), in which case whether the TX was released cannot be known
     Unknown,
 }
 
@@ -2286,7 +2285,8 @@ pub enum TryFailBatchTransferOutcome {
     Failed,
     Refreshed,
     /// the transfer was not failed: the released signed TX could not be revoked (ack.clean
-    /// denied), or the sender proxy no longer knows the operation and it has not expired yet
+    /// denied), the sender proxy no longer knows the operation and it has not expired yet,
+    /// or its TX was found on-chain while the operation was Initiated
     Denied,
 }
 

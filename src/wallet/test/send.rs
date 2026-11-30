@@ -5427,6 +5427,319 @@ fn send_end_after_fail_or_end() {
     );
 }
 
+/// Retry an on-chain send locally when its proxy is unavailable.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn send_end_recovers_on_chain_without_proxy() {
+    initialize();
+
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+    let asset = party.issue_asset_nia(None);
+    let receive = rcv_party.blind_receive();
+    let (mut server, forwarding) = failing_list_proxy(Arc::new(AtomicBool::new(false)));
+    let begin = party
+        .wallet
+        .send_begin(
+            party.online,
+            blind_recipient_map(&asset.asset_id, &receive, Assignment::Fungible(66)),
+            false,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            Some(format!("rpc://{}/json-rpc", server.host_with_port())),
+            false,
+        )
+        .unwrap();
+    let batch_transfer_idx = begin.batch_transfer_idx.unwrap();
+    let txid = party.db_batch_transfer(batch_transfer_idx).txid.unwrap();
+    let signed = party.wallet.sign_psbt(begin.psbt, None).unwrap();
+
+    let guard = stop_mining();
+    // The first send_end must reach the simulated crash without querying this TX.
+    MOCK_TX_CONFIRMATION_FAILURES.with_borrow_mut(|ids| ids.insert(txid.clone()));
+    MOCK_SEND_END_CRASH.replace(Some(()));
+    let result = party.wallet.send_end(party.online, signed);
+    assert_matches!(result, Err(Error::Internal { .. }));
+    MOCK_TX_CONFIRMATION_FAILURES.with_borrow_mut(|ids| ids.remove(&txid));
+    rcv_party.wait_for_refresh(None);
+    assert!(rcv_party.check_test_transfer_status_recipient(
+        &receive.recipient_id,
+        TransferStatus::WaitingConfirmations,
+    ));
+    assert!(wait_for_function(
+        || party
+            .wallet
+            .indexer()
+            .get_tx_confirmations(&txid)
+            .unwrap()
+            .is_some(),
+        10,
+        500,
+    ));
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Initiated));
+
+    // Recovery must work without any further proxy calls.
+    forwarding.remove();
+    let unavailable = server
+        .mock("POST", "/json-rpc")
+        .with_status(503)
+        .expect(0)
+        .create();
+    let unsigned_path = party
+        .list_transfers(Some(&asset.asset_id))
+        .into_iter()
+        .find(|t| t.batch_transfer_idx == batch_transfer_idx)
+        .unwrap()
+        .psbt_path
+        .unwrap();
+    let signed = party
+        .wallet
+        .sign_psbt(fs::read_to_string(unsigned_path).unwrap(), None)
+        .unwrap();
+    let result = party.wallet.send_end(party.online, signed).unwrap();
+    assert_eq!(result.txid, txid);
+    assert_eq!(result.batch_transfer_idx, batch_transfer_idx);
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingConfirmations));
+    assert!(party.db_reserved_txos().is_empty());
+    let (transfer, _, _) = party.get_test_transfer_sender(&txid);
+    assert!(transfer.consignment_hash.is_some());
+    unavailable.assert();
+
+    drop(guard);
+    mine(false);
+    party.wait_for_transfer_status_sender(Some(&asset.asset_id), &txid, TransferStatus::Settled);
+    rcv_party.wait_for_transfer_status_recipient(
+        Some(&asset.asset_id),
+        &receive.recipient_id,
+        TransferStatus::Settled,
+    );
+    assert_eq!(
+        party.get_asset_balance(&asset.asset_id).settled,
+        AMOUNT - 66
+    );
+    assert_eq!(rcv_party.get_asset_balance(&asset.asset_id).settled, 66);
+}
+
+/// A re-signed donation retry delivers missing consignments after R1 broadcasts the original TX.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn donation_retry_posts_missing_consignment_after_broadcast() {
+    donation_retry_after_broadcast_impl(true, true);
+}
+
+/// An unreachable recipient must not block later delivery or on-chain donation finalization.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn donation_retry_completes_with_unreachable_recipient() {
+    donation_retry_after_broadcast_impl(false, false);
+}
+
+#[cfg(feature = "electrum")]
+fn donation_retry_after_broadcast_impl(restore_proxy: bool, resign: bool) {
+    use bdk_wallet::bitcoin::{
+        ScriptBuf, Witness,
+        key::TapTweak,
+        secp256k1::Message,
+        sighash::{Prevouts, SighashCache, TapSighashType},
+        taproot,
+    };
+
+    initialize();
+
+    let mut party = get_funded_party!();
+    let mut first = get_funded_party!();
+    let mut second = get_funded_party!();
+    let mut third = get_funded_party!();
+    let asset = party.issue_asset_nia(None);
+    let (mut server, forwarding) = failing_list_proxy(Arc::new(AtomicBool::new(false)));
+    let endpoint = format!("rpc://{}/json-rpc", server.host_with_port());
+    let receive_first = first.blind_receive();
+    let receive_second = second.blind_receive_with_endpoints(None, vec![endpoint.clone()]);
+    let receive_third = third.blind_receive();
+    let mut recipient_second = blind_recipient(&receive_second, Assignment::Fungible(66));
+    recipient_second.transport_endpoints = vec![endpoint];
+    let begin = party
+        .wallet
+        .send_begin(
+            party.online,
+            HashMap::from([(
+                asset.asset_id.clone(),
+                vec![
+                    blind_recipient(&receive_first, Assignment::Fungible(66)),
+                    recipient_second,
+                    blind_recipient(&receive_third, Assignment::Fungible(66)),
+                ],
+            )]),
+            true,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            Some(PROXY_ENDPOINT.clone()),
+            false,
+        )
+        .unwrap();
+    let batch_transfer_idx = begin.batch_transfer_idx.unwrap();
+    let txid = party.db_batch_transfer(batch_transfer_idx).txid.unwrap();
+    let signed = party.wallet.sign_psbt(begin.psbt, None).unwrap();
+
+    // R1's post succeeds; R2's fails before the local transaction can commit.
+    forwarding.remove();
+    let unavailable = server
+        .mock("POST", "/json-rpc")
+        .with_body(r#"{"jsonrpc":"2.0","id":null,"result":null}"#)
+        .expect_at_least(1)
+        .create();
+    let result = party.wallet.send_end(party.online, signed.clone());
+    assert_matches!(result, Err(Error::NoValidTransportEndpoint));
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Initiated));
+
+    // R1 downloads and broadcasts its donation, while R2 still has no consignment.
+    let guard = stop_mining();
+    first.wait_for_refresh(None);
+    assert!(first.check_test_transfer_status_recipient(
+        &receive_first.recipient_id,
+        TransferStatus::WaitingConfirmations,
+    ));
+    assert!(wait_for_function(
+        || party
+            .wallet
+            .indexer()
+            .get_tx_confirmations(&txid)
+            .unwrap()
+            .is_some(),
+        10,
+        500,
+    ));
+
+    let signed = if resign {
+        // Recover from the saved unsigned PSBT with a valid signature that changes the witness.
+        let psbt_path = party
+            .list_transfers(Some(&asset.asset_id))
+            .into_iter()
+            .find(|t| t.batch_transfer_idx == batch_transfer_idx)
+            .unwrap()
+            .psbt_path
+            .unwrap();
+        let unsigned = Psbt::from_str(&fs::read_to_string(psbt_path).unwrap()).unwrap();
+        let mut resigned =
+            Psbt::from_str(&party.wallet.sign_psbt(unsigned.to_string(), None).unwrap()).unwrap();
+        let input = &unsigned.inputs[0];
+        let internal_key = input.tap_internal_key.unwrap();
+        let (_, (_, path)) = input.tap_key_origins.get(&internal_key).unwrap();
+        let mnemonic = Mnemonic::parse(party.wallet.get_keys().mnemonic.unwrap()).unwrap();
+        let secp = Secp256k1::new();
+        let keypair = Xpriv::new_master(BdkNetwork::Regtest, &mnemonic.to_seed(""))
+            .unwrap()
+            .derive_priv(&secp, path)
+            .unwrap()
+            .to_keypair(&secp);
+        assert_eq!(keypair.x_only_public_key().0, internal_key);
+        let keypair = keypair.tap_tweak(&secp, input.tap_merkle_root).to_keypair();
+        let prevouts: Vec<_> = unsigned
+            .inputs
+            .iter()
+            .map(|input| input.witness_utxo.clone().unwrap())
+            .collect();
+        assert_eq!(
+            prevouts[0].script_pubkey,
+            ScriptBuf::new_p2tr(&secp, internal_key, input.tap_merkle_root)
+        );
+        let sighash_type = input
+            .sighash_type
+            .unwrap_or(TapSighashType::Default.into())
+            .taproot_hash_ty()
+            .unwrap();
+        let sighash = SighashCache::new(&unsigned.unsigned_tx)
+            .taproot_key_spend_signature_hash(0, &Prevouts::All(&prevouts), sighash_type)
+            .unwrap();
+        let message = Message::from(sighash);
+        // BDK signs Schnorr deterministically; auxiliary randomness makes this witness differ.
+        let signature = secp.sign_schnorr_with_aux_rand(&message, &keypair, &[42; 32]);
+        secp.verify_schnorr(&signature, &message, &keypair.x_only_public_key().0)
+            .unwrap();
+        resigned.inputs[0].final_script_witness =
+            Some(Witness::from_slice(&[taproot::Signature {
+                signature,
+                sighash_type,
+            }
+            .to_vec()]));
+        let original_tx = Psbt::from_str(&signed).unwrap().extract_tx().unwrap();
+        let resigned_tx = resigned.clone().extract_tx().unwrap();
+        assert_eq!(resigned_tx.compute_txid(), original_tx.compute_txid());
+        assert_ne!(resigned_tx.compute_wtxid(), original_tx.compute_wtxid());
+        resigned.to_string()
+    } else {
+        signed
+    };
+
+    let restored = if restore_proxy {
+        unavailable.remove();
+        Some(forwarding.create())
+    } else {
+        None
+    };
+    party.wallet.send_end(party.online, signed).unwrap();
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingConfirmations));
+    third.wait_for_refresh(None);
+    assert!(third.check_test_transfer_status_recipient(
+        &receive_third.recipient_id,
+        TransferStatus::WaitingConfirmations,
+    ));
+    if let Some(restored) = restored {
+        second.wait_for_refresh(None);
+        assert!(second.check_test_transfer_status_recipient(
+            &receive_second.recipient_id,
+            TransferStatus::WaitingConfirmations,
+        ));
+        restored.assert();
+    } else {
+        unavailable.assert();
+        assert!(second.check_test_transfer_status_recipient(
+            &receive_second.recipient_id,
+            TransferStatus::WaitingCounterparty,
+        ));
+    }
+    let (transfers, _, _) = party.get_test_transfers_sender(&txid);
+    let delivered = transfers[&asset.asset_id]
+        .iter()
+        .find(|t| t.recipient_id.as_deref() == Some(receive_third.recipient_id.as_str()))
+        .unwrap();
+    assert!(
+        party
+            .db_transfer_transport_endpoints_data(delivered.idx)
+            .iter()
+            .filter(|(tte, _)| tte.kind == TransportEndpointKind::RecipientProxy)
+            .all(|(tte, _)| tte.used)
+    );
+    drop(guard);
+    mine(false);
+    for (receiver, receive) in [(&mut first, &receive_first), (&mut third, &receive_third)] {
+        receiver.wait_for_transfer_status_recipient(
+            None,
+            &receive.recipient_id,
+            TransferStatus::Settled,
+        );
+        assert_eq!(receiver.get_asset_balance(&asset.asset_id).settled, 66);
+    }
+    party.wait_for_transfer_status_sender(Some(&asset.asset_id), &txid, TransferStatus::Settled);
+    assert_eq!(
+        party.get_asset_balance(&asset.asset_id).settled,
+        AMOUNT - 3 * 66
+    );
+    if restore_proxy {
+        second.wait_for_transfer_status_recipient(
+            None,
+            &receive_second.recipient_id,
+            TransferStatus::Settled,
+        );
+        assert_eq!(second.get_asset_balance(&asset.asset_id).settled, 66);
+    }
+}
+
 /// A send ended again after its operation has expired (e.g. retried after a crash, or completed
 /// by another multisig cosigner) is completed if the sender proxy knows the operation, without
 /// posting anything, and is then failed as an expired operation whose TX was never released.

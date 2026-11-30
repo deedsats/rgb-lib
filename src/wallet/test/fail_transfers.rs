@@ -1,5 +1,161 @@
 use super::*;
 
+/// An interrupted donation end must not be failed, including by the bulk expiration sweep.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn initiated_donation_already_broadcast() {
+    initialize();
+
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+    let asset = party.issue_asset_nia(None);
+    let amount = 66;
+    let receive = rcv_party.blind_receive_with_endpoints(None, vec![]);
+    let recipient_map = HashMap::from([(
+        asset.asset_id.clone(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(amount),
+            recipient_id: receive.recipient_id.clone(),
+            public_key: None,
+            expiration_timestamp: None,
+            encryption: Encryption::Optional,
+            witness_data: None,
+            transport_endpoints: vec![],
+        }],
+    )]);
+    let begin = party
+        .wallet
+        .send_begin(
+            party.online,
+            recipient_map,
+            true,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            None,
+            false,
+        )
+        .unwrap();
+    let batch_transfer_idx = begin.batch_transfer_idx.unwrap();
+    let signed_psbt = party.wallet.sign_psbt(begin.psbt, None).unwrap();
+    let psbt = Psbt::from_str(&signed_psbt).unwrap();
+    let txid = psbt.unsigned_tx.compute_txid().to_string();
+    let reserved_count = party.db_reserved_txos().len();
+    assert!(reserved_count > 0);
+
+    // Broadcast without committing any of send_end's DB changes.
+    let guard = stop_mining();
+    let txn = party.wallet.database().begin_transaction().unwrap();
+    party.wallet.send_end_impl(&txn, &psbt).unwrap();
+    drop(txn);
+    assert!(wait_for_function(
+        || party
+            .wallet
+            .indexer()
+            .get_tx_confirmations(&txid)
+            .unwrap()
+            .is_some(),
+        10,
+        500,
+    ));
+
+    // Simulate discovering the interrupted operation after its expiration.
+    let txn = party.wallet.database().begin_transaction().unwrap();
+    let batch_transfer = txn
+        .get_batch_transfers_by_txid(&txid)
+        .unwrap()
+        .into_iter()
+        .find(|bt| !bt.incoming)
+        .unwrap();
+    let mut updated: DbBatchTransferActMod = batch_transfer.into();
+    updated.expiration = ActiveValue::Set(Some(now().unix_timestamp() - 3600));
+    txn.update_batch_transfer(&mut updated).unwrap();
+    txn.commit().unwrap();
+
+    assert!(!party.fail_transfers_all());
+    assert_matches!(
+        party.fail_transfers(Some(batch_transfer_idx), false, false),
+        Err(Error::CannotFailBatchTransfer)
+    );
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Initiated));
+    assert_eq!(party.db_reserved_txos().len(), reserved_count);
+
+    let result = party.wallet.send_end(party.online, signed_psbt).unwrap();
+    assert_eq!(result.batch_transfer_idx, batch_transfer_idx);
+    assert_eq!(result.txid, txid);
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingConfirmations));
+    drop(guard);
+    mine(false);
+    party.wait_for_transfer_status_sender(None, &txid, TransferStatus::Settled);
+    assert_eq!(
+        party.get_asset_balance(&asset.asset_id).settled,
+        AMOUNT - amount
+    );
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn sweep_skips_initiated_tx_lookup_error() {
+    initialize();
+
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+    let assets = [party.issue_asset_nia(None), party.issue_asset_nia(None)];
+    let mut batches = vec![];
+    for asset in assets {
+        let receive = rcv_party.blind_receive_with_endpoints(None, vec![]);
+        let mut recipient = blind_recipient(&receive, Assignment::Fungible(66));
+        recipient.transport_endpoints.clear();
+        let begin = party
+            .wallet
+            .send_begin(
+                party.online,
+                HashMap::from([(asset.asset_id, vec![recipient])]),
+                false,
+                FEE_RATE,
+                MIN_CONFIRMATIONS,
+                default_send_expiration(),
+                None,
+                false,
+            )
+            .unwrap();
+        batches.push(party.db_batch_transfer(begin.batch_transfer_idx.unwrap()));
+    }
+    let txn = party.wallet.database().begin_transaction().unwrap();
+    for batch in &batches {
+        let mut updated: DbBatchTransferActMod = batch.clone().into();
+        updated.expiration = ActiveValue::Set(Some(now().unix_timestamp() - 3600));
+        txn.update_batch_transfer(&mut updated).unwrap();
+    }
+    txn.commit().unwrap();
+
+    let txid = batches[0].txid.as_ref().unwrap();
+    MOCK_TX_CONFIRMATION_FAILURES.with_borrow_mut(|ids| ids.insert(txid.clone()));
+    assert!(party.fail_transfers_all());
+    assert_eq!(
+        party.db_batch_transfer(batches[0].idx).status,
+        TransferStatus::Initiated
+    );
+    assert_eq!(
+        party.db_batch_transfer(batches[1].idx).status,
+        TransferStatus::Failed
+    );
+    assert_matches!(
+        party.fail_transfers(Some(batches[0].idx), false, false),
+        Err(Error::Indexer { .. })
+    );
+
+    MOCK_TX_CONFIRMATION_FAILURES.with_borrow_mut(|ids| ids.remove(txid));
+    assert!(party.fail_transfers_all());
+    assert_eq!(
+        party.db_batch_transfer(batches[0].idx).status,
+        TransferStatus::Failed
+    );
+    assert!(party.db_reserved_txos().is_empty());
+}
+
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
