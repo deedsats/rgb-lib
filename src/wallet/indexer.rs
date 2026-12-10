@@ -4,9 +4,16 @@
 
 use super::*;
 
+/// Error code Bitcoin Core returns for an unknown transaction.
+#[cfg(feature = "bitcoind")]
+const BITCOIND_RPC_INVALID_ADDRESS_OR_KEY: i32 = -5;
+
 /// Indexer for a wallet.
 #[non_exhaustive]
 pub enum Indexer {
+    /// Bitcoin Core node (with a synced `-txindex`)
+    #[cfg(feature = "bitcoind")]
+    Bitcoind(Box<BitcoindClient>),
     /// Electrum indexer
     #[cfg(feature = "electrum")]
     Electrum(Box<BdkElectrumClient<ElectrumClient>>),
@@ -15,9 +22,260 @@ pub enum Indexer {
     Esplora(Box<EsploraClient>),
 }
 
+/// Bitcoin Core RPC client with the sync capabilities detected when going online.
+#[cfg(feature = "bitcoind")]
+pub struct BitcoindClient {
+    pub(crate) inner: BitcoindRpcClient,
+    /// Whether the node has a synced BIP158 block filter index (`-blockfilterindex`), allowing
+    /// the wallet to fetch only the blocks matching its scripts instead of every block
+    pub(crate) block_filters: bool,
+}
+
+#[cfg(feature = "bitcoind")]
+impl std::ops::Deref for BitcoindClient {
+    type Target = BitcoindRpcClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[cfg(feature = "bitcoind")]
+impl BitcoindClient {
+    /// Bring the BDK wallet up to date with the Bitcoin Core node: apply the blocks since the
+    /// wallet's last checkpoint (handling reorgs), then the mempool.
+    ///
+    /// With a block filter index on the node only the blocks matching the wallet scripts are
+    /// fetched, otherwise every block is.
+    ///
+    /// The outputs spent by the TXs the wallet tracks are fetched as well, see
+    /// [`Self::insert_prev_txouts`].
+    pub(crate) fn sync_bdk_wallet(&self, bdk_wallet: &mut BdkWallet) -> Result<(), Error> {
+        let bdk_sync_error = |e: &dyn fmt::Display| Error::FailedBdkSync {
+            details: e.to_string(),
+        };
+
+        // the emitter tracks the unconfirmed TXs the wallet knows to report the evicted ones
+        let unconfirmed_txs: Vec<_> = bdk_wallet
+            .transactions()
+            .filter(|tx| !tx.chain_position.is_confirmed())
+            .map(|tx| tx.tx_node.tx.clone())
+            .collect();
+
+        if self.block_filters {
+            self.sync_block_filters(bdk_wallet)?;
+        } else {
+            let mut emitter = BitcoindEmitter::new(
+                &self.inner,
+                bdk_wallet.latest_checkpoint(),
+                0,
+                unconfirmed_txs.clone(),
+            );
+            while let Some(event) = emitter.next_block().map_err(IndexerError::from)? {
+                let height = event.block_height();
+                let connected_to = event.connected_to();
+                self.insert_block_prev_txouts(bdk_wallet, &event.block.txdata)?;
+                bdk_wallet
+                    .apply_block_connected_to(&event.block, height, connected_to)
+                    .map_err(|e| bdk_sync_error(&e))?;
+            }
+        }
+
+        let mut emitter = BitcoindEmitter::new(
+            &self.inner,
+            bdk_wallet.latest_checkpoint(),
+            0,
+            unconfirmed_txs,
+        );
+        let mut mempool = emitter.mempool().map_err(IndexerError::from)?;
+        let orphans =
+            self.insert_prev_txouts(bdk_wallet, mempool.update.iter().map(|(tx, _)| tx.as_ref()))?;
+        // a TX spending from one the node doesn't know anymore has left the mempool along with it
+        // (replaced or evicted since the mempool was read), so the wallet is not given it
+        if !orphans.is_empty() {
+            mempool
+                .update
+                .retain(|(tx, _)| !orphans.contains(&tx.compute_txid()));
+        }
+        bdk_wallet.apply_unconfirmed_txs(mempool.update);
+        bdk_wallet.apply_evicted_txs(mempool.evicted);
+        Ok(())
+    }
+
+    /// Insert into the BDK wallet the outputs spent by the TXs among `txs` that it will track once
+    /// they are applied, fetching from the node the ones the wallet doesn't know.
+    ///
+    /// A node only hands over the TXs themselves, while the wallet also needs the outputs they
+    /// spend: to calculate their fee and, for an unconfirmed TX spending a taproot output of the
+    /// wallet along with foreign ones, to verify its signatures (BDK drops the TXs it cannot
+    /// verify). This must be called before applying the TXs, so that a sync failing halfway cannot
+    /// leave the wallet with a TX lacking them.
+    ///
+    /// Returns the TXs spending from a TX the node doesn't know, which lack some of these outputs
+    /// and therefore must not be applied.
+    fn insert_prev_txouts<'a>(
+        &self,
+        bdk_wallet: &mut BdkWallet,
+        txs: impl Iterator<Item = &'a BdkTransaction> + Clone,
+    ) -> Result<HashSet<Txid>, Error> {
+        let mut orphans = HashSet::new();
+        // the wallet indexes the outputs it's given: one paying to it can reveal more of its
+        // scripts and make other TXs relevant, so go on until there's nothing left to insert
+        loop {
+            let mut inserted = false;
+            for tx in relevant_txs(bdk_wallet, txs.clone()) {
+                let txid = tx.compute_txid();
+                if tx.is_coinbase() || orphans.contains(&txid) {
+                    continue;
+                }
+                for outpoint in tx.input.iter().map(|txin| txin.previous_output) {
+                    if bdk_wallet.tx_graph().get_txout(outpoint).is_some() {
+                        continue;
+                    }
+                    let Some(txout) = self.prev_txout(&outpoint)? else {
+                        orphans.insert(txid);
+                        break;
+                    };
+                    bdk_wallet.insert_txout(outpoint, txout);
+                    inserted = true;
+                }
+            }
+            if !inserted {
+                return Ok(orphans);
+            }
+        }
+    }
+
+    /// [`Self::insert_prev_txouts`] for the TXs of a block, which fails if the node doesn't know
+    /// one of the TXs they spend from (it knows them all unless the block gets reorged meanwhile).
+    fn insert_block_prev_txouts(
+        &self,
+        bdk_wallet: &mut BdkWallet,
+        block_txs: &[BdkTransaction],
+    ) -> Result<(), Error> {
+        let orphans = self.insert_prev_txouts(bdk_wallet, block_txs.iter())?;
+        if let Some(txid) = orphans.iter().next() {
+            return Err(Error::Indexer {
+                details: format!("the node doesn't know a TX spent by the mined TX {txid}"),
+            });
+        }
+        Ok(())
+    }
+
+    /// The output at `outpoint`, `None` if the node doesn't know its TX.
+    fn prev_txout(&self, outpoint: &BdkOutPoint) -> Result<Option<TxOut>, Error> {
+        let prev_tx = match self.inner.get_raw_transaction(&outpoint.txid, None) {
+            Ok(prev_tx) => prev_tx,
+            // the node has a synced txindex (checked when going online), so an unknown TX is
+            // neither mined nor in the mempool
+            Err(BitcoindRpcError::JsonRpc(BitcoindJsonRpcError::Rpc(e)))
+                if e.code == BITCOIND_RPC_INVALID_ADDRESS_OR_KEY =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(IndexerError::from(e).into()),
+        };
+        match prev_tx.output.into_iter().nth(outpoint.vout as usize) {
+            Some(txout) => Ok(Some(txout)),
+            None => Err(Error::Indexer {
+                details: format!("previous output {outpoint} does not exist"),
+            }),
+        }
+    }
+
+    /// Apply the blocks since the wallet's last checkpoint using the node BIP158 filters, fetching
+    /// only the ones matching the wallet scripts.
+    ///
+    /// The filters are matched against the revealed scripts plus the lookahead ones: if a pass
+    /// reveals new scripts (as the used ones get discovered), the filters are scanned again from
+    /// the same starting point so no gap in the derivation is left unchecked.
+    fn sync_block_filters(&self, bdk_wallet: &mut BdkWallet) -> Result<(), Error> {
+        let bdk_sync_error = |e: &dyn fmt::Display| Error::FailedBdkSync {
+            details: e.to_string(),
+        };
+        let next_indices = |bdk_wallet: &BdkWallet| -> Vec<(KeychainKind, u32)> {
+            bdk_wallet
+                .keychains()
+                .map(|(kc, _)| (kc, bdk_wallet.next_derivation_index(kc)))
+                .collect()
+        };
+        let start_cp = bdk_wallet.latest_checkpoint();
+        loop {
+            let indices = next_indices(bdk_wallet);
+            let lookahead = bdk_wallet.spk_index().lookahead();
+            let spks: Vec<ScriptBuf> = indices
+                .iter()
+                .flat_map(|(kc, next_index)| {
+                    bdk_wallet
+                        .unbounded_spk_iter(*kc)
+                        .take((next_index + lookahead) as usize)
+                        .map(|(_, spk)| spk)
+                })
+                .collect();
+            for event in BitcoindFilterIter::new(&self.inner, start_cp.clone(), spks) {
+                let event = event.map_err(|e| Error::Indexer {
+                    details: e.to_string(),
+                })?;
+                // advance the chain to this block whether it matched or not, so the blocks
+                // that did match always have their predecessor in the chain to connect to
+                let block_id = event.cp.block_id();
+                bdk_wallet
+                    .apply_update(Update {
+                        chain: Some(event.cp),
+                        ..Default::default()
+                    })
+                    .map_err(|e| bdk_sync_error(&e))?;
+                if let Some(block) = &event.block {
+                    self.insert_block_prev_txouts(bdk_wallet, &block.txdata)?;
+                    bdk_wallet
+                        .apply_block_connected_to(block, block_id.height, block_id)
+                        .map_err(|e| bdk_sync_error(&e))?;
+                }
+            }
+            if next_indices(bdk_wallet) == indices {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The TXs among `txs` that BDK will insert into the wallet when they are applied together.
+///
+/// As in BDK, these are the TXs paying to or spending from the wallet scripts, also counting the
+/// outputs and scripts the wallet only learns from the other TXs in `txs`, plus the TXs
+/// conflicting with such a TX the wallet already has.
+#[cfg(feature = "bitcoind")]
+fn relevant_txs<'a>(
+    bdk_wallet: &BdkWallet,
+    txs: impl Iterator<Item = &'a BdkTransaction> + Clone,
+) -> Vec<&'a BdkTransaction> {
+    let graph = bdk_wallet.tx_graph();
+    let is_relevant = |index: &KeychainTxOutIndex<KeychainKind>, tx: &BdkTransaction| {
+        index.is_tx_relevant(tx)
+            || graph
+                .direct_conflicts(tx)
+                .filter_map(|(_, txid)| graph.get_tx(txid))
+                .any(|conflict| index.is_tx_relevant(&conflict))
+    };
+    let index = bdk_wallet.spk_index();
+    // indexing a TX only teaches the index something if the TX is relevant to it already, so
+    // without any such TX no other one can become relevant
+    if !txs.clone().any(|tx| is_relevant(index, tx)) {
+        return vec![];
+    }
+    let mut index = index.clone();
+    for tx in txs.clone() {
+        let _ = index.index_tx(tx);
+    }
+    txs.filter(|tx| is_relevant(&index, tx)).collect()
+}
+
 impl Indexer {
     pub(crate) fn block_hash(&self, height: usize) -> Result<String, IndexerError> {
         Ok(match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(client) => client.get_block_hash(height as u64)?.to_string(),
             #[cfg(feature = "electrum")]
             Indexer::Electrum(client) => {
                 client.inner.block_header(height)?.block_hash().to_string()
@@ -29,6 +287,11 @@ impl Indexer {
 
     pub(crate) fn broadcast(&self, tx: &BdkTransaction) -> Result<(), IndexerError> {
         match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(client) => {
+                client.send_raw_transaction(tx)?;
+                Ok(())
+            }
             #[cfg(feature = "electrum")]
             Indexer::Electrum(client) => {
                 client.transaction_broadcast(tx)?;
@@ -44,6 +307,17 @@ impl Indexer {
 
     pub(crate) fn fee_estimation(&self, blocks: u16) -> Result<f64, Error> {
         Ok(match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(client) => {
+                let estimate = client
+                    .estimate_smart_fee(blocks, None)
+                    .map_err(IndexerError::from)?;
+                // fee_rate is in BTC/kvB
+                let Some(fee_rate) = estimate.fee_rate else {
+                    return Err(Error::CannotEstimateFees);
+                };
+                fee_rate.to_sat() as f64 / 1_000.0
+            }
             #[cfg(feature = "electrum")]
             Indexer::Electrum(client) => {
                 let estimate = client
@@ -71,10 +345,10 @@ impl Indexer {
                         let mut upper_key = None;
                         for k in estimate_map.keys() {
                             match k.cmp(&blocks) {
-                                Ordering::Less => {
+                                cmp::Ordering::Less => {
                                     lower_key = Some(k);
                                 }
-                                Ordering::Greater => {
+                                cmp::Ordering::Greater => {
                                     upper_key = Some(k);
                                     break;
                                 }
@@ -101,11 +375,16 @@ impl Indexer {
         })
     }
 
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
     pub(crate) fn full_scan<K: Ord + Clone, R: Into<FullScanRequest<K>>>(
         &self,
         request: R,
     ) -> Result<FullScanResponse<K>, IndexerError> {
         match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(_) => {
+                unreachable!("bitcoind syncs via BitcoindClient::sync_bdk_wallet")
+            }
             #[cfg(feature = "electrum")]
             Indexer::Electrum(client) => {
                 Ok(client.full_scan(request, INDEXER_STOP_GAP, INDEXER_BATCH_SIZE, true)?)
@@ -119,6 +398,13 @@ impl Indexer {
 
     pub(crate) fn get_latest_block_height(&self) -> Result<u32, Error> {
         Ok(match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(client) => {
+                let height = client.get_block_count().map_err(IndexerError::from)?;
+                u32::try_from(height).map_err(|_| Error::Indexer {
+                    details: s!("bitcoind returned invalid height"),
+                })?
+            }
             #[cfg(feature = "electrum")]
             Indexer::Electrum(client) => {
                 let header = client
@@ -135,7 +421,31 @@ impl Indexer {
     }
 
     pub(crate) fn get_tx_confirmations(&self, txid: &str) -> Result<Option<u64>, Error> {
+        #[cfg(test)]
+        if let Some((_, height)) = mock_chain_tx(txid) {
+            let tip = self.get_latest_block_height()?;
+            return Ok(Some(u64::from(tip.saturating_sub(height) + 1)));
+        }
         Ok(match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(client) => {
+                let txid = Txid::from_str(txid).unwrap();
+                match client.get_raw_transaction_info(&txid, None) {
+                    Ok(info) => Some(u64::from(info.confirmations.unwrap_or(0))),
+                    Err(BitcoindRpcError::JsonRpc(BitcoindJsonRpcError::Rpc(e)))
+                        if e.code == BITCOIND_RPC_INVALID_ADDRESS_OR_KEY =>
+                    {
+                        if e.message.contains("genesis block coinbase") {
+                            Some(u64::MAX)
+                        } else {
+                            // the node has a synced txindex (checked when going online), so
+                            // an unknown TX is neither mined nor in the mempool
+                            None
+                        }
+                    }
+                    Err(e) => return Err(IndexerError::from(e).into()),
+                }
+            }
             #[cfg(feature = "electrum")]
             Indexer::Electrum(client) => {
                 let tx_details = match client.inner.raw_call(
@@ -194,11 +504,87 @@ impl Indexer {
         })
     }
 
+    /// Whether the output at `outpoint` has been spent by a confirmed TX. The output of a TX that
+    /// isn't confirmed, or doesn't exist, hasn't.
+    pub(crate) fn output_spent_on_chain(&self, outpoint: &BdkOutPoint) -> Result<bool, Error> {
+        Ok(match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(client) => {
+                let info = match client.get_raw_transaction_info(&outpoint.txid, None) {
+                    Ok(info) => info,
+                    // the node has a synced txindex (checked when going online), so an unknown TX
+                    // is neither mined nor in the mempool
+                    Err(BitcoindRpcError::JsonRpc(BitcoindJsonRpcError::Rpc(e)))
+                        if e.code == BITCOIND_RPC_INVALID_ADDRESS_OR_KEY =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(IndexerError::from(e).into()),
+                };
+                if info.confirmations.unwrap_or(0) == 0 || info.vout.len() <= outpoint.vout as usize
+                {
+                    return Ok(false);
+                }
+                // without the mempool, the node reports the output of a confirmed TX until a
+                // confirmed TX spends it
+                client
+                    .get_tx_out(&outpoint.txid, outpoint.vout, Some(false))
+                    .map_err(IndexerError::from)?
+                    .is_none()
+            }
+            #[cfg(feature = "electrum")]
+            Indexer::Electrum(client) => {
+                let prev_tx = match client.inner.transaction_get(&outpoint.txid) {
+                    Ok(tx) => tx,
+                    Err(e)
+                        if e.to_string()
+                            .contains("No such mempool or blockchain transaction") =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(IndexerError::from(e).into()),
+                };
+                let Some(output) = prev_tx.output.get(outpoint.vout as usize) else {
+                    return Ok(false);
+                };
+                // a TX spending the output is in the history of its script, confirmed if its
+                // height is positive (it's 0 or -1 in the mempool)
+                let history = client
+                    .inner
+                    .script_get_history(&output.script_pubkey)
+                    .map_err(IndexerError::from)?;
+                for entry in history {
+                    if entry.height <= 0 || entry.tx_hash == outpoint.txid {
+                        continue;
+                    }
+                    let tx = client
+                        .inner
+                        .transaction_get(&entry.tx_hash)
+                        .map_err(IndexerError::from)?;
+                    if tx.input.iter().any(|i| i.previous_output == *outpoint) {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            #[cfg(feature = "esplora")]
+            Indexer::Esplora(client) => client
+                .get_output_status(&outpoint.txid, u64::from(outpoint.vout))
+                .map_err(IndexerError::from)?
+                .is_some_and(|status| {
+                    status.spent && status.status.is_some_and(|tx_status| tx_status.confirmed)
+                }),
+        })
+    }
+
     pub(crate) fn populate_tx_cache(
         &self,
-        #[cfg_attr(feature = "esplora", allow(unused))] bdk_wallet: &BdkWallet,
+        #[cfg_attr(any(feature = "esplora", feature = "bitcoind"), allow(unused))]
+        bdk_wallet: &BdkWallet,
     ) {
         match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(_) => {}
             #[cfg(feature = "electrum")]
             Indexer::Electrum(client) => {
                 client.populate_tx_cache(bdk_wallet.tx_graph().full_txs().map(|tx_node| tx_node.tx))
@@ -208,11 +594,16 @@ impl Indexer {
         }
     }
 
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
     pub(crate) fn sync<I: 'static>(
         &self,
         request: impl Into<SyncRequest<I>>,
     ) -> Result<SyncResponse, IndexerError> {
         match self {
+            #[cfg(feature = "bitcoind")]
+            Indexer::Bitcoind(_) => {
+                unreachable!("bitcoind syncs via BitcoindClient::sync_bdk_wallet")
+            }
             #[cfg(feature = "electrum")]
             Indexer::Electrum(client) => Ok(client.sync(request, INDEXER_BATCH_SIZE, true)?),
             #[cfg(feature = "esplora")]
@@ -223,15 +614,109 @@ impl Indexer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "_online"))]
 mod tests {
     use super::*;
 
-    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    #[cfg(feature = "_online")]
     const TEST_TXID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
     #[cfg(feature = "electrum")]
     const GENESIS_HEADER_HEX: &str = "0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c";
+
+    #[cfg(feature = "bitcoind")]
+    const TEST_TPUB: &str = "tpubD6NzVbkrYhZ4WLczPJWReQycCJdd6YVWXubbVUFnJ5KgU5MDQrD998ZJLSmaB7GVcCnJSDWprxmrGkJ6SvgQC6QAffVpqSvonXmeizXcrkN";
+
+    #[cfg(feature = "bitcoind")]
+    fn bitcoind_client(url: &str) -> BitcoindClient {
+        let client =
+            BitcoindRpcClient::new(url, BitcoindRpcAuth::UserPass(s!("user"), s!("password")))
+                .expect("bitcoind client");
+        BitcoindClient {
+            inner: client,
+            block_filters: false,
+        }
+    }
+
+    #[cfg(feature = "bitcoind")]
+    fn bitcoind_indexer(url: &str) -> Indexer {
+        Indexer::Bitcoind(Box::new(bitcoind_client(url)))
+    }
+
+    /// Mock a node knowing only the given TXs.
+    #[cfg(feature = "bitcoind")]
+    fn mock_bitcoind_txs(server: &mut mockito::Server, txs: &[&BdkTransaction]) -> mockito::Mock {
+        let txs: HashMap<String, String> = txs
+            .iter()
+            .map(|tx| {
+                let mut bytes = vec![];
+                tx.consensus_encode(&mut bytes).unwrap();
+                (tx.compute_txid().to_string(), hex::encode(bytes))
+            })
+            .collect();
+        server
+            .mock("POST", "/")
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                let req: serde_json::Value =
+                    serde_json::from_slice(request.body().expect("mock bitcoind request body"))
+                        .expect("parse mock bitcoind request");
+                assert_eq!(req["method"], "getrawtransaction");
+                let txid = req["params"][0].as_str().expect("mock bitcoind request TXID");
+                let (result, error) = match txs.get(txid) {
+                    Some(tx) => (format!(r#""{tx}""#), s!("null")),
+                    None => (
+                        s!("null"),
+                        format!(
+                            r#"{{"code":{BITCOIND_RPC_INVALID_ADDRESS_OR_KEY},"message":"No such mempool or blockchain transaction"}}"#
+                        ),
+                    ),
+                };
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":{result},"error":{error}}}"#,
+                    req["id"]
+                )
+                .into()
+            })
+            .expect_at_least(1)
+            .create()
+    }
+
+    /// A wallet that has seen no TX.
+    #[cfg(feature = "bitcoind")]
+    fn empty_bdk_wallet() -> BdkWallet {
+        BdkWallet::create(
+            format!("wpkh({TEST_TPUB}/0/*)"),
+            format!("wpkh({TEST_TPUB}/1/*)"),
+        )
+        .network(BdkNetwork::Regtest)
+        .create_wallet_no_persist()
+        .unwrap()
+    }
+
+    /// A TX spending the given outputs and paying to the given script.
+    #[cfg(feature = "bitcoind")]
+    fn tx_paying_to(
+        prevouts: &[BdkOutPoint],
+        script_pubkey: ScriptBuf,
+        sats: u64,
+    ) -> BdkTransaction {
+        BdkTransaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: prevouts
+                .iter()
+                .map(|prevout| TxIn {
+                    previous_output: *prevout,
+                    ..Default::default()
+                })
+                .collect(),
+            output: vec![TxOut {
+                value: BdkAmount::from_sat(sats),
+                script_pubkey,
+            }],
+        }
+    }
 
     #[cfg(feature = "electrum")]
     fn electrum_indexer(url: &str) -> Indexer {
@@ -248,6 +733,34 @@ mod tests {
     fn esplora_indexer(url: &str) -> Indexer {
         let opts = EsploraBuilder::new(url).max_retries(0).timeout(1);
         Indexer::Esplora(Box::new(EsploraClient::from_builder(opts)))
+    }
+
+    #[cfg(feature = "bitcoind")]
+    fn run_bitcoind_get_tx_confirmations_error_case(
+        error_code: i32,
+        error_message: &str,
+    ) -> Result<Option<u64>, Error> {
+        let mut server = mockito::Server::new();
+        let error_message = error_message.to_string();
+        let mock = server
+            .mock("POST", "/")
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                let req: serde_json::Value =
+                    serde_json::from_slice(request.body().expect("mock bitcoind request body"))
+                        .expect("parse mock bitcoind request");
+                assert_eq!(req["method"], "getrawtransaction");
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"result":null,"error":{{"code":{error_code},"message":"{error_message}"}}}}"#,
+                    req["id"]
+                )
+                .into()
+            })
+            .create();
+
+        let result = bitcoind_indexer(&server.url()).get_tx_confirmations(TEST_TXID);
+        mock.assert();
+        result
     }
 
     #[cfg(feature = "electrum")]
@@ -275,9 +788,6 @@ mod tests {
     fn start_electrum_mock(
         handler: impl Fn(&str, &serde_json::Value) -> String + Send + 'static,
     ) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{BufRead, Write};
-        use std::net::TcpListener;
-
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock electrum");
         let port = listener.local_addr().expect("mock electrum addr").port();
         let url = format!("tcp://127.0.0.1:{port}");
@@ -417,6 +927,124 @@ mod tests {
         }
 
         result
+    }
+
+    #[cfg(feature = "bitcoind")]
+    #[test]
+    fn test_bitcoind_get_tx_confirmations_not_found() {
+        let res = run_bitcoind_get_tx_confirmations_error_case(
+            BITCOIND_RPC_INVALID_ADDRESS_OR_KEY,
+            "No such mempool or blockchain transaction",
+        )
+        .unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[cfg(feature = "bitcoind")]
+    #[test]
+    fn test_bitcoind_get_tx_confirmations_genesis_coinbase() {
+        let res = run_bitcoind_get_tx_confirmations_error_case(
+            BITCOIND_RPC_INVALID_ADDRESS_OR_KEY,
+            "The genesis block coinbase is not considered an ordinary transaction",
+        )
+        .unwrap();
+        assert_eq!(res, Some(u64::MAX));
+    }
+
+    #[cfg(feature = "bitcoind")]
+    #[test]
+    fn test_bitcoind_get_tx_confirmations_protocol_error() {
+        let res =
+            run_bitcoind_get_tx_confirmations_error_case(-32603, "internal error").unwrap_err();
+        assert_matches!(res, Error::Indexer { .. });
+    }
+
+    // a TX spending from one the node doesn't know is reported, instead of failing the sync
+    #[cfg(feature = "bitcoind")]
+    #[test]
+    fn test_bitcoind_insert_prev_txouts_unknown_parent() {
+        let mut bdk_wallet = empty_bdk_wallet();
+        let wallet_spk = |index: u32| {
+            bdk_wallet
+                .peek_address(KeychainKind::External, index)
+                .script_pubkey()
+        };
+        let foreign_spk = ScriptBuf::from_bytes(vec![0x51]);
+
+        // 2 TXs paying to the wallet: the node knows the parent of the 1st one only
+        let parent = tx_paying_to(&[BdkOutPoint::null()], foreign_spk.clone(), 3000);
+        let unknown_parent = tx_paying_to(&[BdkOutPoint::null()], foreign_spk, 4000);
+        let parent_out = BdkOutPoint::new(parent.compute_txid(), 0);
+        let unknown_parent_out = BdkOutPoint::new(unknown_parent.compute_txid(), 0);
+        let tx = tx_paying_to(&[parent_out], wallet_spk(0), 2000);
+        let orphan = tx_paying_to(&[unknown_parent_out], wallet_spk(1), 2000);
+
+        let mut server = mockito::Server::new();
+        let mock = mock_bitcoind_txs(&mut server, &[&parent]);
+        let orphans = bitcoind_client(&server.url())
+            .insert_prev_txouts(&mut bdk_wallet, [&orphan, &tx].into_iter())
+            .unwrap();
+        mock.assert();
+
+        assert_eq!(orphans, HashSet::from([orphan.compute_txid()]));
+        assert!(bdk_wallet.tx_graph().get_txout(parent_out).is_some());
+        assert!(
+            bdk_wallet
+                .tx_graph()
+                .get_txout(unknown_parent_out)
+                .is_none()
+        );
+    }
+
+    // the outputs spent by a TX that becomes relevant only once a fetched output is inserted (as
+    // it pays to the wallet, revealing more of its scripts) are fetched as well
+    #[cfg(feature = "bitcoind")]
+    #[test]
+    fn test_bitcoind_insert_prev_txouts_revealing_output() {
+        let mut bdk_wallet = empty_bdk_wallet();
+        let lookahead = bdk_wallet.spk_index().lookahead();
+        let wallet_spk = |index: u32| {
+            bdk_wallet
+                .peek_address(KeychainKind::External, index)
+                .script_pubkey()
+        };
+        let foreign_spk = ScriptBuf::from_bytes(vec![0x51]);
+
+        // a TX paying to the last script the wallet looks for, which the wallet has not seen
+        let missed = tx_paying_to(&[BdkOutPoint::null()], wallet_spk(lookahead - 1), 3000);
+        let missed_out = BdkOutPoint::new(missed.compute_txid(), 0);
+        // a TX spending it and paying to the wallet
+        let tx_1 = tx_paying_to(&[missed_out], wallet_spk(0), 2000);
+        // a TX paying to a script the wallet only looks for once it knows the missed output
+        let parent = tx_paying_to(&[BdkOutPoint::null()], foreign_spk, 3000);
+        let parent_out = BdkOutPoint::new(parent.compute_txid(), 0);
+        let far_spk = wallet_spk(2 * lookahead - 2);
+        assert!(!bdk_wallet.is_mine(far_spk.clone()));
+        let tx_2 = tx_paying_to(&[parent_out], far_spk, 2000);
+
+        let mut server = mockito::Server::new();
+        let mock = mock_bitcoind_txs(&mut server, &[&missed, &parent]);
+        let orphans = bitcoind_client(&server.url())
+            .insert_prev_txouts(&mut bdk_wallet, [&tx_1, &tx_2].into_iter())
+            .unwrap();
+        mock.assert();
+        assert!(orphans.is_empty());
+
+        // the wallet now looks for the far script, so it tracks the TX paying to it
+        assert!(bdk_wallet.is_mine(tx_2.output[0].script_pubkey.clone()));
+        bdk_wallet.apply_unconfirmed_txs([(tx_2.clone(), 1)]);
+        assert!(
+            bdk_wallet
+                .transactions()
+                .any(|tx| tx.tx_node.txid == tx_2.compute_txid())
+        );
+        // and it knows the fee of both TXs
+        for tx in [&tx_1, &tx_2] {
+            assert_eq!(
+                bdk_wallet.calculate_fee(tx).unwrap(),
+                BdkAmount::from_sat(1000)
+            );
+        }
     }
 
     #[cfg(feature = "electrum")]
@@ -772,5 +1400,42 @@ mod tests {
         let res = indexer.broadcast(&tx).unwrap_err();
         assert_matches!(res, IndexerError::Esplora { .. });
         mock.assert();
+    }
+
+    #[cfg(feature = "esplora")]
+    fn run_esplora_output_spent_on_chain_case(outspend_body: &str) -> bool {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", format!("/tx/{TEST_TXID}/outspend/1").as_str())
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(outspend_body)
+            .create();
+        let outpoint = BdkOutPoint {
+            txid: Txid::from_str(TEST_TXID).unwrap(),
+            vout: 1,
+        };
+        let res = esplora_indexer(&server.url())
+            .output_spent_on_chain(&outpoint)
+            .unwrap();
+        mock.assert();
+        res
+    }
+
+    #[cfg(feature = "esplora")]
+    #[test]
+    fn test_esplora_output_spent_on_chain() {
+        // spent by a confirmed TX
+        assert!(run_esplora_output_spent_on_chain_case(&format!(
+            r#"{{"spent": true, "txid": "{TEST_TXID}", "vin": 0, "status": {{"confirmed": true, "block_height": 95, "block_hash": "0000000000000000000000000000000000000000000000000000000000000000", "block_time": 1600000000}}}}"#
+        )));
+        // spent by a TX in the mempool
+        assert!(!run_esplora_output_spent_on_chain_case(&format!(
+            r#"{{"spent": true, "txid": "{TEST_TXID}", "vin": 0, "status": {{"confirmed": false}}}}"#
+        )));
+        // unspent
+        assert!(!run_esplora_output_spent_on_chain_case(
+            r#"{"spent": false}"#
+        ));
     }
 }

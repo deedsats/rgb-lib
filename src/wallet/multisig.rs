@@ -4,7 +4,7 @@
 
 use super::*;
 
-const HUB_OPS_DIR: &str = "hub_ops";
+pub(crate) const HUB_OPS_DIR: &str = "hub_ops";
 
 // BIP-341 NUMS H point (0250929b74...) with 32-zero chain code, formatted as a BIP-32 xpub.
 // BIP-388 requires every key in a tr() policy to be a derivable @i/** reference, so a
@@ -198,6 +198,11 @@ impl MultisigKeys {
 /// An RGB multisig wallet.
 ///
 /// Can be obtained with the [`MultisigWallet::new`] method.
+///
+/// For now, a multisig wallet refuses the mints of bridged assets paying it (it can still receive
+/// regular transfers of bridged assets): its cosigners would check a received mint each on its
+/// own, so one not checking it could make the others fail it while the lock may have been made.
+/// This is temporary, it will be addressed along with other open issues of multisig wallets.
 pub struct MultisigWallet {
     pub(crate) internals: WalletInternals,
     pub(crate) keys: MultisigKeys,
@@ -212,7 +217,7 @@ impl WalletCore for MultisigWallet {
         &mut self.internals
     }
 
-    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    #[cfg(feature = "_online")]
     fn sync_wallet(
         &mut self,
         txn: &DbTxn,
@@ -245,7 +250,7 @@ impl WalletCore for MultisigWallet {
 impl WalletBackup for MultisigWallet {}
 
 impl WalletOffline for MultisigWallet {
-    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    #[cfg(feature = "_online")]
     fn get_new_addresses(
         &mut self,
         keychain: KeychainKind,
@@ -266,13 +271,32 @@ impl WalletOffline for MultisigWallet {
     }
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl WalletOnline for MultisigWallet {
     fn wallet_specific_consistency_checks(&mut self, _txn: &DbTxn) -> Result<(), Error> {
         Ok(())
     }
 
     fn supports_out_of_band_exchange(&self) -> bool {
+        false
+    }
+
+    // every cosigner ends an operation, which another one may have failed in the meantime
+    fn shares_operations(&self) -> bool {
+        true
+    }
+
+    // every cosigner downloads the consignment from the recipient proxy
+    fn releases_received_transfer_data(&self) -> bool {
+        false
+    }
+
+    // TODO: temporary, until the receive of a mint is coordinated among cosigners (along with
+    // other open issues of multisig wallets). Each cosigner checks a received mint on its own,
+    // while a cosigner that doesn't check it may fail it on the hub (e.g. at its invoice
+    // expiration), making the others fail it too: as the lock may have been made already, the
+    // mint would then complete on an output no cosigner tracks
+    fn accepts_received_mints(&self) -> bool {
         false
     }
 
@@ -315,7 +339,7 @@ impl WalletOnline for MultisigWallet {
 impl RgbWalletOpsOffline for MultisigWallet {}
 
 /// Common online APIs of the wallet.
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl RgbWalletOpsOnline for MultisigWallet {
     fn fail_transfers(
         &mut self,
@@ -346,7 +370,7 @@ impl RgbWalletOpsOnline for MultisigWallet {
 }
 
 /// Multisig-specific options for the [`MultisigWallet::go_online`] method.
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct MultisigOnlineOptions {
@@ -358,7 +382,7 @@ pub struct MultisigOnlineOptions {
 
 /// Voting status for multisig operations.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct MultisigVotingStatus {
     /// xPubs of cosigners that ACKed
@@ -372,17 +396,21 @@ pub struct MultisigVotingStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 struct ReceiveMetadata {
     invoice: String,
     min_confirmations: u8,
     expiration_timestamp: i64,
     secret_seal: Option<GraphSeal>,
+    seed: String,
+    #[serde(default)]
+    retention_deadline: Option<i64>,
+    receive_amount_policy: ReceiveAmountPolicy,
 }
 
 /// Operations for multisig wallets.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub enum Operation {
     // CreateUtxos variants
     /// Create UTXOs operation waiting for user's response (ACK/NACK)
@@ -557,13 +585,13 @@ pub enum Operation {
 }
 
 #[derive(Debug, Clone)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub(crate) struct FileResponse {
     pub(crate) r#type: FileType,
     pub(crate) filepath: PathBuf,
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl InfoBatchTransfer {
     fn extract_from_files(files: &[FileResponse]) -> Result<Self, Error> {
         let transfer_data_file = files
@@ -580,7 +608,7 @@ impl InfoBatchTransfer {
     }
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 fn extract_fascia_path(files: &[FileResponse]) -> Result<String, Error> {
     files
         .iter()
@@ -591,7 +619,7 @@ fn extract_fascia_path(files: &[FileResponse]) -> Result<String, Error> {
         })
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 fn extract_fascia_from_files(files: &[FileResponse]) -> Result<Fascia, Error> {
     let fascia_file = files
         .iter()
@@ -599,18 +627,16 @@ fn extract_fascia_from_files(files: &[FileResponse]) -> Result<Fascia, Error> {
         .ok_or(Error::MultisigUnexpectedData {
             details: s!("fascia not found"),
         })?;
-    let file = fs::File::open(&fascia_file.filepath)?;
-    let reader = io::BufReader::new(file);
-    serde_json::from_reader(reader).map_err(|_| Error::MultisigUnexpectedData {
+    read_fascia(&fascia_file.filepath).map_err(|_| Error::MultisigUnexpectedData {
         details: s!("invalid fascia"),
     })
 }
 
 #[derive(Debug, Clone)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub(crate) struct NoDetails;
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub(crate) trait OperationHandler {
     type Details: Clone;
 
@@ -639,10 +665,10 @@ pub(crate) trait OperationHandler {
     }
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub(crate) struct CreateUtxosHandler;
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl OperationHandler for CreateUtxosHandler {
     type Details = NoDetails;
 
@@ -676,10 +702,10 @@ impl OperationHandler for CreateUtxosHandler {
     }
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub(crate) struct SendBtcHandler;
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl OperationHandler for SendBtcHandler {
     type Details = NoDetails;
 
@@ -713,16 +739,21 @@ impl OperationHandler for SendBtcHandler {
     }
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub(crate) struct SendRgbHandler;
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl OperationHandler for SendRgbHandler {
     type Details = SendDetails;
 
     fn extract_details(files: &[FileResponse]) -> Result<Self::Details, Error> {
         let fascia_path = extract_fascia_path(files)?;
         let info_batch_transfer = InfoBatchTransfer::extract_from_files(files)?;
+        if !info_batch_transfer.is_operation(&TypeOfTransition::Transfer) {
+            return Err(Error::MultisigUnexpectedData {
+                details: s!("operation data is not of a send"),
+            });
+        }
         Ok(SendDetails {
             fascia_path,
             min_confirmations: info_batch_transfer.min_confirmations,
@@ -760,8 +791,17 @@ impl OperationHandler for SendRgbHandler {
         wallet: &mut MultisigWallet,
         combined_psbt: &Psbt,
     ) -> Result<String, Error> {
-        let res = wallet.send_end_impl(txn, combined_psbt)?;
-        Ok(res.txid)
+        match wallet.send_end_impl(txn, combined_psbt) {
+            Ok(res) => Ok(res.txid),
+            // the operation has already been executed locally and the transfer has since failed
+            // (as agreed through the hub transfer status) or progressed: there is nothing left to
+            // execute, and the operation must still be marked as processed so the sync can move
+            // past it. The transfer cannot have been failed by this cosigner before the operation
+            // got approved, as multisig begins are dry runs, saving nothing until the approved
+            // operation is executed
+            Err(Error::CannotEndTransfer { txid }) => Ok(txid),
+            Err(e) => Err(e),
+        }
     }
 
     fn reconstruct_transfer_directory(
@@ -773,16 +813,21 @@ impl OperationHandler for SendRgbHandler {
     }
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub(crate) struct InflateHandler;
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl OperationHandler for InflateHandler {
     type Details = InflateDetails;
 
     fn extract_details(files: &[FileResponse]) -> Result<Self::Details, Error> {
         let fascia_path = extract_fascia_path(files)?;
         let info_batch_transfer = InfoBatchTransfer::extract_from_files(files)?;
+        if !info_batch_transfer.is_operation(&TypeOfTransition::Inflate) {
+            return Err(Error::MultisigUnexpectedData {
+                details: s!("operation data is not of an inflation"),
+            });
+        }
         if info_batch_transfer.transfers.len() != 1 {
             return Err(Error::MultisigUnexpectedData {
                 details: format!(
@@ -827,8 +872,16 @@ impl OperationHandler for InflateHandler {
         wallet: &mut MultisigWallet,
         combined_psbt: &Psbt,
     ) -> Result<String, Error> {
-        let res = wallet.inflate_end_impl(txn, combined_psbt)?;
-        Ok(res.txid)
+        match wallet.inflate_end_impl(txn, combined_psbt) {
+            Ok(res) => Ok(res.txid),
+            // the operation has already been executed locally, which saved the transfer as
+            // progressed: there is nothing left to execute, and the operation must still be
+            // marked as processed so the sync can move past it. The transfer cannot have been
+            // failed by this cosigner before the operation got approved, as multisig begins are
+            // dry runs, saving nothing until the approved operation is executed
+            Err(Error::CannotEndTransfer { txid }) => Ok(txid),
+            Err(e) => Err(e),
+        }
     }
 
     fn reconstruct_transfer_directory(
@@ -840,16 +893,21 @@ impl OperationHandler for InflateHandler {
     }
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub(crate) struct BurnHandler;
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl OperationHandler for BurnHandler {
     type Details = BurnDetails;
 
     fn extract_details(files: &[FileResponse]) -> Result<Self::Details, Error> {
         let fascia_path = extract_fascia_path(files)?;
         let info_batch_transfer = InfoBatchTransfer::extract_from_files(files)?;
+        if !info_batch_transfer.is_operation(&TypeOfTransition::Burn) {
+            return Err(Error::MultisigUnexpectedData {
+                details: s!("operation data is not of a burn"),
+            });
+        }
         if info_batch_transfer.transfers.len() != 1 {
             return Err(Error::MultisigUnexpectedData {
                 details: format!(
@@ -862,6 +920,12 @@ impl OperationHandler for BurnHandler {
             fascia_path,
             min_confirmations: info_batch_transfer.min_confirmations,
             entropy: info_batch_transfer.entropy,
+            burn_reason: info_batch_transfer
+                .transfers
+                .values()
+                .next()
+                .and_then(|transfer| transfer.main_transition.burn_reason())
+                .map(|burn_reason| burn_reason.to_string()),
         })
     }
 
@@ -894,8 +958,16 @@ impl OperationHandler for BurnHandler {
         wallet: &mut MultisigWallet,
         combined_psbt: &Psbt,
     ) -> Result<String, Error> {
-        let res = wallet.burn_end_impl(txn, combined_psbt)?;
-        Ok(res.txid)
+        match wallet.burn_end_impl(txn, combined_psbt) {
+            Ok(res) => Ok(res.txid),
+            // the operation has already been executed locally, which saved the transfer as
+            // progressed: there is nothing left to execute, and the operation must still be
+            // marked as processed so the sync can move past it. The transfer cannot have been
+            // failed by this cosigner before the operation got approved, as multisig begins are
+            // dry runs, saving nothing until the approved operation is executed
+            Err(Error::CannotEndTransfer { txid }) => Ok(txid),
+            Err(e) => Err(e),
+        }
     }
 
     fn reconstruct_transfer_directory(
@@ -909,7 +981,7 @@ impl OperationHandler for BurnHandler {
 
 /// Information about an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct OperationInfo {
     /// Index of the operation
@@ -922,7 +994,7 @@ pub struct OperationInfo {
 
 /// Response to an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub enum RespondToOperation {
     /// ACK the operation with a signed PSBT
     Ack(String),
@@ -932,7 +1004,7 @@ pub enum RespondToOperation {
 
 /// Result of an operation initialization.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct InitOperationResult {
     /// PSBT of the operation
@@ -943,7 +1015,7 @@ pub struct InitOperationResult {
 
 /// The role of the user on the hub.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 pub enum UserRole {
     /// A cosigner
     Cosigner,
@@ -951,7 +1023,7 @@ pub enum UserRole {
     WatchOnly,
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl From<UserRoleResponse> for UserRole {
     fn from(orig: UserRoleResponse) -> Self {
         match orig {
@@ -963,7 +1035,7 @@ impl From<UserRoleResponse> for UserRole {
 
 /// Information about the hub.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
 pub struct HubInfo {
     /// The minimum supported rgb-lib version
@@ -978,7 +1050,7 @@ pub struct HubInfo {
     pub user_role: UserRole,
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl From<InfoResponse> for HubInfo {
     fn from(orig: InfoResponse) -> Self {
         Self {
@@ -991,7 +1063,7 @@ impl From<InfoResponse> for HubInfo {
     }
 }
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 enum PostData {
     BeginOperationData(Box<BeginOperationData>),
     Psbt(Psbt),
@@ -1001,36 +1073,55 @@ enum PostData {
 impl MultisigWallet {
     /// Create a new RGB multisig wallet based on the provided [`WalletData`] and
     /// [`MultisigKeys`].
+    ///
+    /// Returns [`Error::WalletAlreadyOpen`] if another instance owns the directory.
     pub fn new(wallet_data: WalletData, keys: MultisigKeys) -> Result<Self, Error> {
+        // cosigners derive addresses through the hub, which can't reuse them
+        if wallet_data.address_reuse_vanilla || wallet_data.address_reuse_colored_auto {
+            return Err(Error::UnsupportedAddressReuse {
+                details: s!("multisig wallets don't support it"),
+            });
+        }
         let wdata = wallet_data.clone();
 
         // wallet keys
         let descs = keys.build_descriptors(wdata.bitcoin_network)?;
+        if wdata.max_allocations_per_utxo == 0 {
+            return Err(Error::NoMaxAllocationsPerUtxo);
+        }
 
         // wallet directory and file logging setup
         let fingerprint = hash_bytes_hex(format!("{}|{}", descs.colored, descs.vanilla).as_bytes())
             [..8]
             .to_string();
-        let (wallet_dir, logger, _logger_guard) = setup_new_wallet(&wallet_data, &fingerprint)?;
-        fs::create_dir_all(wallet_dir.join(HUB_OPS_DIR))?;
+        let (wallet_dir, directory_lock) =
+            lock_wallet_dir(&wallet_data.data_dir, &fingerprint, true)?;
+        let (logger, _logger_guard) = setup_new_wallet(&wallet_data, &wallet_dir)?;
+        create_dir_synced(&wallet_dir.join(HUB_OPS_DIR))?;
 
         // setup rgb-lib DB
         let database = setup_db(&wallet_dir)?;
 
         // setup the BDK wallet, persisting its data inside the rgb-lib DB
-        let txn = database.begin_transaction()?;
         let bdk_wallet = setup_bdk(
-            &txn,
+            &database,
             &wallet_dir,
             descs.colored,
             descs.vanilla,
-            true,
             wdata.bitcoin_network,
         )?;
-        txn.commit()?;
+
+        // migrate any legacy filesystem RGB data into the DB (one-time, no-op otherwise)
+        migrate_rgb_fs_to_db(&wallet_dir, &database)?;
 
         // setup RGB
-        setup_rgb(&wallet_dir, wdata.supported_schemas, wdata.bitcoin_network)?;
+        setup_rgb(
+            &database,
+            wdata.supported_schemas,
+            wdata.bitcoin_network,
+            wdata.allow_reckless_schemas,
+            &logger,
+        )?;
 
         info!(logger, "New multisig wallet completed");
         Ok(Self {
@@ -1042,8 +1133,9 @@ impl MultisigWallet {
                 wallet_dir,
                 bdk_wallet,
                 bdk_pending: Arc::new(Mutex::new(ChangeSet::default())),
-                #[cfg(any(feature = "electrum", feature = "esplora"))]
+                #[cfg(feature = "_online")]
                 online_data: None,
+                _directory_lock: directory_lock,
             },
             keys,
         })
@@ -1086,7 +1178,7 @@ impl MultisigWallet {
 }
 
 /// Online APIs of the wallet
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl MultisigWallet {
     fn is_cosigner(&self) -> Result<bool, Error> {
         Ok(matches!(
@@ -1161,7 +1253,7 @@ impl MultisigWallet {
         files: &[FileResponse],
     ) -> Result<(), Error> {
         let transfer_dir = self.get_transfer_dir(txid);
-        fs::create_dir_all(&transfer_dir)?;
+        create_dir_synced(&transfer_dir)?;
         let batch_transfer = InfoBatchTransfer::extract_from_files(files)?;
         let batch_data_str = serde_json::to_string(&batch_transfer).expect("serializable");
         atomic_write(
@@ -1169,9 +1261,7 @@ impl MultisigWallet {
             batch_data_str.as_bytes(),
         )?;
         let fascia = extract_fascia_from_files(files)?;
-        let fascia_str = serde_json::to_string(&fascia).expect("serializable");
-        let fascia_path = transfer_dir.join(FASCIA_FILE);
-        atomic_write(&fascia_path, fascia_str.as_bytes())?;
+        write_fascia(&transfer_dir.join(FASCIA_FILE), &fascia)?;
         Ok(())
     }
 
@@ -1282,9 +1372,9 @@ impl MultisigWallet {
         files.append(&mut additional_files);
         let response = self
             .hub_client()
-            .post_operation(files, OperationType::Issuance)?;
-        let mut runtime = self.rgb_runtime()?;
-        let asset = self.import_and_save_contract(txn, issue_data, &mut runtime)?;
+            .post_operation(files, OperationType::Issuance, None)?;
+        let mut stock = self.rgb_stock(txn)?;
+        let asset = self.import_and_save_contract(txn, issue_data, &mut stock)?;
         self.mark_operation_as_processed(txn, response.operation_idx)?;
         T::from_issuance(txn, self, &asset, issue_data)
     }
@@ -1445,6 +1535,9 @@ impl MultisigWallet {
             amounts,
             inflation_amounts,
             reject_list_url,
+            false,
+            None,
+            false,
         )?;
         let res = self.upload_and_process_issuance(&txn, &issue_data, vec![])?;
         txn.commit()?;
@@ -1452,15 +1545,19 @@ impl MultisigWallet {
         Ok(res)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn receive_impl(
         &mut self,
+        online: Online,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
         recipient_type: RecipientType,
         operation_type: OperationType,
+        encryption: Option<Encryption>,
     ) -> Result<ReceiveData, Error> {
         if transport_endpoints.is_empty() {
             return Err(Error::UnsupportedTransportType);
@@ -1471,11 +1568,17 @@ impl MultisigWallet {
         // shared receive data creation logic
         let receive_data_internal = self.create_receive_data(
             &txn,
+            Some(online),
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp as i64,
             transport_endpoints,
             recipient_type,
+            encryption,
+            // invoices and addresses cannot be reused by multisig wallets
+            1,
+            None,
         )?;
 
         // post operation and metadata to hub
@@ -1485,10 +1588,17 @@ impl MultisigWallet {
             min_confirmations,
             expiration_timestamp,
             secret_seal: receive_data_internal.blind_seal,
+            seed: hex::encode(&receive_data_internal.operation_secret_key),
+            retention_deadline: receive_data_internal.retention_deadline,
+            receive_amount_policy,
         };
         let metadata_json = serde_json::to_vec(&receive_metadata).expect("serializable");
         let files = vec![(FileType::OperationData, FileSource::Bytes(metadata_json))];
-        let response = self.hub_client().post_operation(files, operation_type)?;
+        let response = self.hub_client().post_operation(
+            files,
+            operation_type,
+            Some(&receive_data_internal.operation_secret_key),
+        )?;
 
         // store transfer
         let batch_transfer_idx =
@@ -1505,6 +1615,8 @@ impl MultisigWallet {
             recipient_id: receive_data_internal.recipient_id,
             expiration_timestamp: expiration_timestamp as u64,
             batch_transfer_idx,
+            public_key: hex::encode(&receive_data_internal.recipient_pubkey),
+            address: receive_data_internal.address,
         })
     }
 
@@ -1512,18 +1624,26 @@ impl MultisigWallet {
     /// resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
+    ///
+    /// A UTXO holds at most one mint right of an asset: an invoice requesting one
+    /// ([`Assignment::MintRight`]) blinds a UTXO that doesn't hold one and isn't due to receive
+    /// one, and a transfer paying a mint right to a UTXO holding one (e.g. through an invoice
+    /// requesting [`Assignment::Any`]) is refused.
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
-    /// invoice and the transfer.
+    /// invoice and the transfer. An expiration more than [`MAX_EXPIRATION_SECS`] in the future is
+    /// refused.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list needs to contain at least 1 endpoint and a maximum of 3. Strings
-    /// specifying invalid endpoints and duplicate ones will cause an error to be raised. A valid
-    /// endpoint string encodes an
+    /// medium. The list needs to contain exactly 1 endpoint, as each proxy enforces the invoice
+    /// quota on its own. Strings specifying invalid endpoints will cause an error to be raised. A
+    /// valid endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`). The out-of-band exchange (requested with an empty list) is not
@@ -1537,9 +1657,11 @@ impl MultisigWallet {
         online: Online,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
+        encryption: Option<Encryption>,
     ) -> Result<ReceiveData, Error> {
         info!(
             self.logger(),
@@ -1550,13 +1672,16 @@ impl MultisigWallet {
         self.check_online(online)?;
         self.check_is_cosigner()?;
         let receive_data = self.receive_impl(
+            online,
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
             RecipientType::Blind,
             OperationType::BlindReceive,
+            encryption,
         )?;
         info!(self.logger(), "Blind receive completed");
         Ok(receive_data)
@@ -1566,18 +1691,21 @@ impl MultisigWallet {
     /// resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
-    /// invoice and the transfer.
+    /// invoice and the transfer. An expiration more than [`MAX_EXPIRATION_SECS`] in the future is
+    /// refused.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list needs to contain at least 1 endpoint and a maximum of 3. Strings
-    /// specifying invalid endpoints and duplicate ones will cause an error to be raised. A valid
-    /// endpoint string encodes an
+    /// medium. The list needs to contain exactly 1 endpoint, as each proxy enforces the invoice
+    /// quota on its own. Strings specifying invalid endpoints will cause an error to be raised. A
+    /// valid endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`). The out-of-band exchange (requested with an empty list) is not
@@ -1591,9 +1719,11 @@ impl MultisigWallet {
         online: Online,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
+        encryption: Option<Encryption>,
     ) -> Result<ReceiveData, Error> {
         info!(
             self.logger(),
@@ -1604,13 +1734,16 @@ impl MultisigWallet {
         self.check_online(online)?;
         self.check_is_cosigner()?;
         let receive_data = self.receive_impl(
+            online,
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp,
             transport_endpoints,
             min_confirmations,
             RecipientType::Witness,
             OperationType::WitnessReceive,
+            encryption,
         )?;
         info!(self.logger(), "Witness receive completed");
         Ok(receive_data)
@@ -1633,21 +1766,22 @@ impl MultisigWallet {
         let asset_schema: AssetSchema = valid_contract.schema_id().try_into()?;
 
         // import and move contract file to the issue consignment path
-        let mut runtime = self.rgb_runtime()?;
-        runtime
+        let mut stock = self.rgb_stock(txn)?;
+        stock
             .import_contract(valid_contract.clone(), &DumbResolver)
             .expect("importing issued contract should work");
         let contract_id = valid_contract.contract_id();
         let asset_id = contract_id.to_string();
         let contract_path = self.get_issue_consignment_path(&asset_id);
         fs::rename(&consignment_file.filepath, &contract_path)?;
+        sync_dir(self.wallet_dir().join(ASSETS_DIR))?;
 
         // handle media files, if any
         let media_files = files
             .iter()
             .filter(|f| matches!(f.r#type, FileType::Media))
             .collect::<Vec<_>>();
-        let attachments = self.extract_attachments(&valid_contract, asset_schema);
+        let attachments = self.extract_attachments(&stock, &valid_contract, asset_schema)?;
         if media_files.len() != attachments.len() {
             return Err(Error::MultisigUnexpectedData {
                 details: format!(
@@ -1674,9 +1808,13 @@ impl MultisigWallet {
                 fs::rename(&media_file.filepath, media_path)?;
             }
         }
+        // a retry must sync entries left behind by a successful rename followed by a failed sync
+        if !attachment_digests.is_empty() {
+            sync_dir(&media_dir)?;
+        }
 
         let asset_data = self.extract_asset_data(
-            &runtime,
+            &stock,
             contract_id,
             asset_schema,
             valid_contract.clone(),
@@ -1684,10 +1822,13 @@ impl MultisigWallet {
         )?;
 
         let mut issue_utxos: HashMap<i32, Vec<Assignment>> = HashMap::new();
-        for a in valid_contract
-            .contract_data()
+        for a in stock
+            .consignment_data(&valid_contract)?
             .allocations(&FilterIncludeAll)
         {
+            let a = a.map_err(|e| Error::Internal {
+                details: format!("cannot read contract allocations: {e}"),
+            })?;
             let outpoint = a.seal.to_outpoint().into();
             let txo = match txn.get_txo(&outpoint)? {
                 Some(txo) => txo,
@@ -1716,7 +1857,7 @@ impl MultisigWallet {
             issue_utxos,
         };
 
-        self.import_and_save_contract(txn, &issue_data, &mut runtime)?;
+        self.import_and_save_contract(txn, &issue_data, &mut stock)?;
         self.update_backup_info(txn, false)?;
 
         Ok(asset_id)
@@ -1774,10 +1915,15 @@ impl MultisigWallet {
             _ => unreachable!("only receive operations"),
         };
 
+        let address = script_pubkey
+            .as_ref()
+            .and_then(|script| self.script_address(script));
+
         // store transfer
         let receive_data_internal = ReceiveDataInternal {
             asset_id: invoice_data.asset_id.clone(),
             detected_assignment: invoice_data.assignment.clone(),
+            receive_amount_policy: receive_metadata.receive_amount_policy,
             invoice_string: receive_metadata.invoice.clone(),
             recipient_id: invoice_data.recipient_id.clone(),
             endpoints,
@@ -1786,6 +1932,24 @@ impl MultisigWallet {
             blind_seal,
             recipient_type_full,
             script_pubkey,
+            operation_secret_key: hex::decode(&receive_metadata.seed).map_err(|_| {
+                Error::MultisigUnexpectedData {
+                    details: s!("invalid operation seed"),
+                }
+            })?,
+            recipient_pubkey: invoice_data
+                .public_key
+                .as_ref()
+                .and_then(|h| hex::decode(h).ok())
+                .unwrap_or_default(),
+            encryption: invoice_data.encryption,
+            retention_deadline: receive_metadata.retention_deadline,
+            quota: 1,
+            invoice_deadline: None,
+            receive_dir: None,
+            address,
+            #[cfg(feature = "_online")]
+            earlier_receives_to_share: vec![],
         };
         let batch_transfer_idx =
             self.store_receive_transfer(txn, &receive_data_internal, min_confirmations)?;
@@ -1795,6 +1959,8 @@ impl MultisigWallet {
             recipient_id,
             expiration_timestamp: receive_data_internal.expiration_timestamp as u64,
             batch_transfer_idx,
+            public_key: hex::encode(&receive_data_internal.recipient_pubkey),
+            address: receive_data_internal.address,
         })
     }
 
@@ -1804,6 +1970,11 @@ impl MultisigWallet {
     /// local index) from the hub.
     /// If the operation is found, it is processed and the operation info is returned.
     /// If the operation isn't found (i.e. the cosigner is already in sync), None is returned.
+    ///
+    /// A send or receive operation created with the previous proxy protocol, which is
+    /// not backward compatible, cannot be processed: [`Error::MultisigLegacyOperation`] is
+    /// returned and the sync does not move past it, as the group must be drained with the
+    /// previous version and abandoned.
     pub fn sync_with_hub(&mut self, online: Online) -> Result<Option<OperationInfo>, Error> {
         info!(self.logger(), "Syncing with hub...");
         self.check_online(online)?;
@@ -1984,8 +2155,63 @@ impl MultisigWallet {
         }
     }
 
+    /// Name of the operation key field in the operation data of the given operation type, if the
+    /// type has one (`operation_secret_key` for a send, `seed` for a receive).
+    fn operation_key_name(operation_type: &OperationType) -> Option<&'static str> {
+        match operation_type {
+            OperationType::SendRgb => Some("operation_secret_key"),
+            OperationType::BlindReceive | OperationType::WitnessReceive => Some("seed"),
+            _ => None,
+        }
+    }
+
+    /// Whether the given operation data lacks the operation key field, as data created with the
+    /// previous proxy protocol does.
+    fn operation_data_lacks_key(key: &str, data: &serde_json::Value) -> bool {
+        data.get(key).is_none_or(|v| v.is_null())
+    }
+
+    /// Whether a send or receive operation was created with the previous proxy protocol, i.e. its
+    /// operation data carries no operation key. The protocol keeps no backward compatibility, so
+    /// such an operation can only come from a group that was not drained before upgrading, which
+    /// cannot be used with this version. The key is written to the operation data when the
+    /// operation is created, so this is detected as soon as the operation is seen, whatever its
+    /// status.
+    fn is_legacy_operation(op: &OperationResponse, files: &[FileResponse]) -> Result<bool, Error> {
+        let Some(key) = Self::operation_key_name(&op.operation_type) else {
+            return Ok(false);
+        };
+        // a legacy operation still has this file, just without the key checked below; a missing
+        // file is a different, unexpected failure, left for the normal handler to report
+        let Some(data_file) = files
+            .iter()
+            .find(|f| matches!(f.r#type, FileType::OperationData))
+        else {
+            return Ok(false);
+        };
+        let reader = io::BufReader::new(fs::File::open(&data_file.filepath)?);
+        let data: serde_json::Value =
+            serde_json::from_reader(reader).map_err(|_| Error::MultisigUnexpectedData {
+                details: s!("invalid operation data"),
+            })?;
+        Ok(Self::operation_data_lacks_key(key, &data))
+    }
+
     fn process_operation(&mut self, op: &OperationResponse) -> Result<Operation, Error> {
         let files = self.get_or_download_files(op.files.clone())?;
+        // an operation from the previous proxy protocol cannot be processed and is not marked as
+        // processed either: the sync stops here on every call, as the group must be drained with
+        // the previous version and abandoned
+        if Self::is_legacy_operation(op, &files)? {
+            error!(
+                self.logger(),
+                "Operation {} was created with the previous proxy protocol, the group cannot be used",
+                op.operation_idx
+            );
+            return Err(Error::MultisigLegacyOperation {
+                operation_idx: op.operation_idx,
+            });
+        }
         Ok(match op.operation_type {
             OperationType::CreateUtxos => {
                 self.handle_operation::<CreateUtxosHandler>(op, &files)?
@@ -2111,6 +2337,18 @@ impl MultisigWallet {
         operation_type: OperationType,
         post_data: PostData,
     ) -> Result<InitOperationResult, Error> {
+        // the hub only accepts the operation seed for the operation types requiring it
+        let seed = if OPERATION_TYPES_REQUIRING_SEED.contains(&operation_type) {
+            match &post_data {
+                PostData::Psbt(_) => None,
+                PostData::BeginOperationData(data) => {
+                    data.info_batch_transfer.operation_secret_key.clone()
+                }
+            }
+        } else {
+            None
+        };
+
         // collect operation files
         let mut files = vec![];
         let psbt = match post_data {
@@ -2131,7 +2369,9 @@ impl MultisigWallet {
         files.push((FileType::OperationPsbt, FileSource::Bytes(psbt.serialize())));
 
         // post operation and its files
-        let response = self.hub_client().post_operation(files, operation_type)?;
+        let response = self
+            .hub_client()
+            .post_operation(files, operation_type, seed.as_deref())?;
 
         Ok(InitOperationResult {
             psbt: psbt.to_string(),
@@ -2221,11 +2461,14 @@ impl MultisigWallet {
     /// refreshing) to the [`TransferStatus::Settled`] status.
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
-    /// transfer. This should be set to the same value specified by the recipient's invoice, so
-    /// that sender and recipient enforce the same deadline; once it passes, the recipient is
-    /// allowed to fail the transfer and the sender will avoid broadcasting it even if a late ACK is
-    /// received. In case of a batch transfer, set it to the minimum (earliest) expiration across
-    /// the recipients' invoices.
+    /// transfer: once it passes, the sender will avoid broadcasting it even if a late ACK is
+    /// received. It must be at least 5 minutes in the future, the clock skew the proxy tolerates
+    /// on timestamps, so that it cannot already be past on the sender proxy's clock. For
+    /// recipients with transport endpoints, it must also be at least 10 minutes (twice that
+    /// tolerance) before the earliest of their invoice expirations, so the TX can only be released
+    /// while they are still waiting for it, even with skewed clocks: their invoices therefore need
+    /// at least 15 minutes left. It must not be more than [`MAX_EXPIRATION_SECS`] in the future.
+    /// [`Error::InvalidExpiration`] is returned otherwise.
     ///
     /// Returns a PSBT ready to be signed and the operation index on the hub.
     pub fn send_init(
@@ -2236,6 +2479,7 @@ impl MultisigWallet {
         fee_rate: u64,
         min_confirmations: u8,
         expiration_timestamp: u64,
+        sender_transport_endpoint: String,
     ) -> Result<InitOperationResult, Error> {
         info!(self.logger(), "Initiate sending...");
         self.check_online(online)?;
@@ -2248,6 +2492,7 @@ impl MultisigWallet {
             fee_rate,
             min_confirmations,
             Some(expiration_timestamp as i64),
+            Some(sender_transport_endpoint),
             true,
         )?;
         let res = self.post_operation(
@@ -2303,6 +2548,9 @@ impl MultisigWallet {
     /// Prepare the PSBT to burn the specified `amount` of RGB assets, with the provided `fee_rate`
     /// (in sat/vB) and post the operation to the hub.
     ///
+    /// The optional `burn_reason` is a hex-encoded 32-byte value committed in the burn transition
+    /// (e.g. a hash binding the burn to an external destination).
+    ///
     /// The `min_confirmations` number determines the minimum number of confirmations needed for
     /// the transaction anchoring the transfer for it to be considered final and move (while
     /// refreshing) to the [`TransferStatus::Settled`] status.
@@ -2313,6 +2561,7 @@ impl MultisigWallet {
         online: Online,
         asset_id: String,
         amount: u64,
+        burn_reason: Option<String>,
         fee_rate: u64,
         min_confirmations: u8,
     ) -> Result<InitOperationResult, Error> {
@@ -2320,8 +2569,15 @@ impl MultisigWallet {
         self.check_online(online)?;
         self.check_is_cosigner()?;
         let txn = self.database().begin_transaction()?;
-        let data =
-            self.burn_begin_impl(&txn, asset_id, amount, fee_rate, min_confirmations, true)?;
+        let data = self.burn_begin_impl(
+            &txn,
+            asset_id,
+            amount,
+            burn_reason,
+            fee_rate,
+            min_confirmations,
+            true,
+        )?;
         let res = self.post_operation(
             OperationType::Burn,
             PostData::BeginOperationData(Box::new(data)),
@@ -2335,6 +2591,43 @@ impl MultisigWallet {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(feature = "_online")]
+    #[test]
+    fn legacy_operation_detection() {
+        // only sends and receives carry an operation key
+        assert_eq!(
+            MultisigWallet::operation_key_name(&OperationType::SendRgb),
+            Some("operation_secret_key")
+        );
+        assert_eq!(
+            MultisigWallet::operation_key_name(&OperationType::BlindReceive),
+            Some("seed")
+        );
+        assert_eq!(
+            MultisigWallet::operation_key_name(&OperationType::WitnessReceive),
+            Some("seed")
+        );
+        for op_type in [
+            OperationType::CreateUtxos,
+            OperationType::SendBtc,
+            OperationType::Inflation,
+            OperationType::Burn,
+        ] {
+            assert_eq!(MultisigWallet::operation_key_name(&op_type), None);
+        }
+
+        // legacy data has no key (or a null one), current data has it
+        let legacy = serde_json::json!({ "min_confirmations": 1 });
+        assert!(MultisigWallet::operation_data_lacks_key(
+            "operation_secret_key",
+            &legacy
+        ));
+        let null_key = serde_json::json!({ "seed": null });
+        assert!(MultisigWallet::operation_data_lacks_key("seed", &null_key));
+        let current = serde_json::json!({ "seed": "00".repeat(32) });
+        assert!(!MultisigWallet::operation_data_lacks_key("seed", &current));
+    }
 
     #[test]
     fn cosigner_display_and_parse() {

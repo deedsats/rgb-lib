@@ -88,6 +88,8 @@ pub trait WalletBackup: WalletCore {
                 let txn = self.database().begin_transaction()?;
                 if let Some(prev_backup_info) = prev_backup_info {
                     let mut prev_backup_info: DbBackupInfoActMod = prev_backup_info.into();
+                    // Model conversion marks fields unchanged; force the timestamp to be restored.
+                    prev_backup_info.last_backup_timestamp.reset();
                     txn.update_backup_info(&mut prev_backup_info)?;
                 } else {
                     txn.del_backup_info()?;
@@ -236,6 +238,14 @@ pub trait WalletBackup: WalletCore {
 }
 
 /// Restore a backup from the given file and password to the provided target directory.
+///
+/// Failed extractions are discarded. If the restoring process exits before completion, restoring
+/// again recovers the interrupted work. This does not guarantee durability after power loss.
+///
+/// Returns [`Error::WalletAlreadyOpen`] if another instance owns the destination wallet directory,
+/// even if it already contains wallet data. An unlocked destination containing wallet data returns
+/// [`Error::WalletDirAlreadyExists`].
+/// Returns [`Error::FingerprintMismatch`] if an archived manifest names a different wallet.
 pub fn restore_backup(backup_path: &str, password: &str, target_dir: &str) -> Result<(), Error> {
     // setup
     fs::create_dir_all(target_dir)?;
@@ -270,24 +280,147 @@ pub fn restore_backup(backup_path: &str, password: &str, target_dir: &str) -> Re
     );
     decrypt_file(&files.encrypted, &files.zip, password, &backup_pub_data)?;
 
-    // check the target wallet directory doesn't already exist
     let fingerprint = get_fingerprint_from_zip(&files.zip)?;
-    let wallet_dir = target_dir_path.join(fingerprint);
-    if wallet_dir.exists() {
-        return Err(Error::WalletDirAlreadyExists {
-            path: wallet_dir.to_string_lossy().to_string(),
-        });
-    }
+    validate_restore_archive(&files.zip, &fingerprint)?;
 
     // restore files
     info!(
         logger.clone(),
         "unzipping {:?} to {:?}", &files.zip, &target_dir_path
     );
-    unzip(&files.zip, &target_dir_path, &logger)?;
+    with_restore_dir(target_dir, &fingerprint, |staging_dir| {
+        unzip(&files.zip, staging_dir, &logger)
+    })?;
 
     info!(logger, "restore completed");
     Ok(())
+}
+
+fn validate_restore_archive(zip_path: &PathBuf, fingerprint: &str) -> Result<(), Error> {
+    #[derive(Deserialize)]
+    struct ManifestFingerprint {
+        master_fingerprint: String,
+    }
+
+    let invalid = || Error::InvalidFilePath {
+        file_path: zip_path.to_string_lossy().into_owned(),
+    };
+    let root = Path::new(fingerprint);
+    let mut components = root.components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(invalid());
+    }
+    let mut archive = get_zip_archive(zip_path)?;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(InternalError::from)?;
+        let path = entry.enclosed_name().ok_or_else(invalid)?;
+        let Ok(relative) = path.strip_prefix(root) else {
+            return Err(invalid());
+        };
+        if (relative.as_os_str().is_empty() && !entry.is_dir())
+            || relative
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            || relative.components().next().is_some_and(|c| {
+                c.as_os_str().eq_ignore_ascii_case(WALLET_LOCK_FILE)
+                    || c.as_os_str()
+                        .eq_ignore_ascii_case(core::WALLET_RESTORE_MARKER)
+            })
+        {
+            return Err(invalid());
+        }
+        // Older backups may have no manifest. If present, it must identify the directory we lock.
+        if path.parent() == Some(root)
+            && path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(core::WALLET_MANIFEST_FILE))
+        {
+            let manifest: ManifestFingerprint =
+                serde_json::from_reader(entry).map_err(InternalError::from)?;
+            if manifest.master_fingerprint != fingerprint {
+                return Err(Error::FingerprintMismatch);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lock_empty_restore_dir(target_dir: &str, fingerprint: &str) -> Result<fs::File, Error> {
+    let (wallet_dir, lock) = core::lock_wallet_dir_for_restore(target_dir, fingerprint, false)?;
+    if wallet_dir.join(core::WALLET_RESTORE_MARKER).try_exists()? {
+        cleanup_incomplete_restore(&wallet_dir)?;
+    }
+    // A constructor may have acquired and released the lock after we created the directory.
+    for entry in fs::read_dir(&wallet_dir)? {
+        if entry?.file_name() != WALLET_LOCK_FILE {
+            return Err(Error::WalletDirAlreadyExists {
+                path: wallet_dir.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    Ok(lock)
+}
+
+// Called only under the directory lock, with a marker proving restore began in an empty wallet.
+// Keep the marker until all payload files are gone, so failed cleanup still blocks constructors.
+fn cleanup_incomplete_restore(wallet_dir: &Path) -> Result<(), Error> {
+    for entry in fs::read_dir(wallet_dir)? {
+        let entry = entry?;
+        if entry.file_name() == WALLET_LOCK_FILE || entry.file_name() == core::WALLET_RESTORE_MARKER
+        {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::remove_file(wallet_dir.join(core::WALLET_RESTORE_MARKER))?;
+    Ok(())
+}
+
+fn with_restore_dir(
+    target_dir: &str,
+    fingerprint: &str,
+    restore: impl FnOnce(&Path) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let wallet_dir = Path::new(target_dir).join(fingerprint);
+    create_dir_synced(&wallet_dir)?;
+    // Reuse a directory holding nothing or only wallet.lock, after recovering an incomplete
+    // restore if necessary. Never remove wallet.lock: another opener could lock a different inode.
+    let _lock = lock_empty_restore_dir(target_dir, fingerprint)?;
+    let marker = wallet_dir.join(core::WALLET_RESTORE_MARKER);
+    fs::File::create_new(&marker)?;
+    let result = (|| {
+        // Stage inside the locked directory to guarantee the same filesystem, including when
+        // the wallet directory is a symlink or mount point. The marker guards recovery if the
+        // process exits during extraction or publication; it does not ensure power-loss durability.
+        let staging_dir = tempfile::tempdir_in(&wallet_dir)?;
+        restore(staging_dir.path())?;
+        let staged_wallet = staging_dir.path().join(fingerprint);
+        // Preserve the destination lockfile's inode by publishing entries, not the directory.
+        for entry in fs::read_dir(&staged_wallet)? {
+            let entry = entry?;
+            let destination = wallet_dir.join(entry.file_name());
+            fs::rename(entry.path(), &destination)?;
+        }
+        staging_dir.close()?;
+        // persist the published names before clearing the incomplete-restore marker
+        sync_dir(&wallet_dir)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // Preserve the restore error. If cleanup fails, the marker still blocks constructors and
+        // allows a later restore to retry cleanup under the lock.
+        let _ = cleanup_incomplete_restore(&wallet_dir);
+    } else {
+        fs::remove_file(marker)?;
+        sync_dir(&wallet_dir)?;
+    }
+    result
 }
 
 pub(crate) fn get_backup_paths(tmp_base_path: &Path) -> Result<BackupPaths, Error> {
@@ -338,15 +471,26 @@ pub(crate) fn zip_dir(
     } else {
         path_in
     };
-    let entry_iterator = WalkDir::new(path_in).into_iter().filter_map(|e| e.ok());
+    // a legacy RGB store migration that crashed between retiring the legacy store and deleting it
+    // can leave the retired copy behind: skip its whole subtree, the DB holds its data
+    let entry_iterator = WalkDir::new(path_in)
+        .into_iter()
+        .filter_entry(|e| !e.path().ends_with(RGB_RUNTIME_DELETING_DIR));
     for entry in entry_iterator {
+        let entry = entry.map_err(std::io::Error::from)?;
         let path = entry.path();
         let name = path.strip_prefix(prefix).map_err(InternalError::from)?;
         let name_str = name.to_str().ok_or_else(|| InternalError::Unexpected)?;
         if path.is_file() {
-            if path.ends_with(LOG_FILE) {
+            if path.ends_with(LOG_FILE)
+                || (path.parent() == Some(path_in.as_path())
+                    && path.file_name().is_some_and(|n| {
+                        n.eq_ignore_ascii_case(WALLET_LOCK_FILE)
+                            || n.eq_ignore_ascii_case(core::WALLET_RESTORE_MARKER)
+                    }))
+            {
                 continue;
-            }; // skip log file
+            }; // skip runtime-only files
             debug!(logger, "adding file {path:?} as {name:?}");
             zip.start_file(name_str, options)
                 .map_err(InternalError::from)?;
@@ -385,7 +529,11 @@ fn get_zip_archive(zip_path: &PathBuf) -> Result<ZipArchive<fs::File>, Error> {
 
 fn get_fingerprint_from_zip(zip_path: &PathBuf) -> Result<String, Error> {
     let archive = get_zip_archive(zip_path)?;
-    let fingerprint = archive.name_for_index(0).unwrap_or_default();
+    let fingerprint = archive
+        .name_for_index(0)
+        .transpose()
+        .map_err(InternalError::from)?
+        .unwrap_or_default();
     Ok(fingerprint.to_string().replace("/", ""))
 }
 
@@ -397,7 +545,7 @@ pub(crate) fn unzip(zip_path: &PathBuf, path_out: &Path, logger: &Logger) -> Res
             Some(path) => path_out.join(path),
             None => continue,
         };
-        if file.name().ends_with('/') {
+        if file.is_dir() {
             debug!(logger, "creating directory {i} as {}", outpath.display());
             fs::create_dir_all(&outpath)?;
         } else {
@@ -541,4 +689,645 @@ fn decrypt_file(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::generate_keys;
+    use crate::wallet::test::PrivateDataDir;
+
+    fn package_backup(archive_path: &PathBuf, backup_path: &PathBuf) {
+        let files = get_backup_paths(backup_path.parent().unwrap()).unwrap();
+        let pub_data = BackupPubData {
+            scrypt_params: ScryptParams::new(Some(1), Some(1), Some(1)),
+            salt: "abcdefghijklmnopqrstuvwx".to_string(),
+            nonce: "abcdefghijklmnopqrs".to_string(),
+            version: BACKUP_VERSION,
+        };
+        encrypt_file(archive_path, &files.encrypted, "password", &pub_data).unwrap();
+        fs::write(
+            &files.backup_pub_data,
+            serde_json::to_vec(&pub_data).unwrap(),
+        )
+        .unwrap();
+        let logger = Logger::root(slog::Discard, slog::o!());
+        zip_dir(
+            &files.tempdir.path().to_path_buf(),
+            backup_path,
+            false,
+            &logger,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restore_excludes_wallet_creation_and_another_restore() {
+        let data_dir = PrivateDataDir::new();
+        let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+        let wallet_keys = SinglesigKeys::from_keys(&keys, None);
+        let marker = data_dir.sub_path(&keys.master_fingerprint).join("restored");
+        with_restore_dir(
+            &data_dir.string(),
+            &keys.master_fingerprint,
+            |staging_dir| {
+                let staged_wallet = staging_dir.join(&keys.master_fingerprint);
+                fs::create_dir(&staged_wallet)?;
+                fs::write(staged_wallet.join("restored"), b"restored state")?;
+                std::thread::scope(|scope| {
+                    let open =
+                        scope.spawn(|| Wallet::new(data_dir.wallet_data(), wallet_keys.clone()));
+                    let restore = scope.spawn(|| {
+                        with_restore_dir(&data_dir.string(), &keys.master_fingerprint, |_| {
+                            panic!("a second restore must not extract files")
+                        })
+                    });
+                    let error = open.join().unwrap().err().unwrap();
+                    assert_matches!(error, Error::WalletAlreadyOpen { .. });
+                    let result: Result<(), Error> = restore.join().unwrap();
+                    assert_matches!(result, Err(Error::WalletAlreadyOpen { .. }));
+                });
+                assert!(!marker.exists());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let _wallet = Wallet::new(data_dir.wallet_data(), wallet_keys).unwrap();
+        assert_eq!(fs::read(marker).unwrap(), b"restored state");
+    }
+
+    #[test]
+    fn restore_reuses_empty_or_lock_only_directory() {
+        for existing_lock in [false, true] {
+            let data_dir = PrivateDataDir::new();
+            let fingerprint = "abcd1234";
+            let wallet_dir = data_dir.sub_path(fingerprint);
+            fs::create_dir(&wallet_dir).unwrap();
+            let lock_path = wallet_dir.join(WALLET_LOCK_FILE);
+            if existing_lock {
+                fs::write(&lock_path, b"persistent lockfile").unwrap();
+            }
+            with_restore_dir(&data_dir.string(), fingerprint, |staging_dir| {
+                let staged_wallet = staging_dir.join(fingerprint);
+                fs::create_dir(&staged_wallet)?;
+                fs::write(staged_wallet.join("restored"), b"restored state")?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                fs::read(wallet_dir.join("restored")).unwrap(),
+                b"restored state"
+            );
+            if existing_lock {
+                assert_eq!(fs::read(lock_path).unwrap(), b"persistent lockfile");
+            }
+        }
+    }
+
+    #[test]
+    fn constructor_wins_between_restore_directory_creation_and_lock() {
+        let data_dir = PrivateDataDir::new();
+        let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+        let wallet_dir = data_dir.sub_path(&keys.master_fingerprint);
+        fs::create_dir(&wallet_dir).unwrap();
+        let wallet = Wallet::new(
+            data_dir.wallet_data(),
+            SinglesigKeys::from_keys(&keys, None),
+        )
+        .unwrap();
+        let manifest = fs::read(wallet_dir.join(core::WALLET_MANIFEST_FILE)).unwrap();
+        let result = lock_empty_restore_dir(&data_dir.string(), &keys.master_fingerprint);
+        assert_matches!(result, Err(Error::WalletAlreadyOpen { .. }));
+        drop(wallet);
+        let result = with_restore_dir(&data_dir.string(), &keys.master_fingerprint, |_| {
+            panic!("an existing wallet must not be overwritten")
+        });
+        assert_matches!(result, Err(Error::WalletDirAlreadyExists { .. }));
+        assert_eq!(
+            fs::read(wallet_dir.join(core::WALLET_MANIFEST_FILE)).unwrap(),
+            manifest
+        );
+    }
+
+    #[test]
+    fn failed_restore_discards_partial_files_and_allows_retry() {
+        let data_dir = PrivateDataDir::new();
+        let fingerprint = "abcd1234";
+        let marker = data_dir.sub_path(fingerprint).join("partial");
+        let result = with_restore_dir(&data_dir.string(), fingerprint, |staging_dir| {
+            let staged_wallet = staging_dir.join(fingerprint);
+            fs::create_dir(&staged_wallet)?;
+            fs::write(staged_wallet.join("partial"), b"partial restore")?;
+            Err(Error::Internal {
+                details: s!("restore failed"),
+            })
+        });
+        assert_matches!(result, Err(Error::Internal { .. }));
+        assert!(!marker.exists());
+        assert_eq!(fs::read_dir(data_dir.path()).unwrap().count(), 1);
+        let (wallet_dir, lock) = lock_wallet_dir(&data_dir.string(), fingerprint, false).unwrap();
+        assert_eq!(fs::read_dir(wallet_dir).unwrap().count(), 1);
+        drop(lock);
+        with_restore_dir(&data_dir.string(), fingerprint, |staging_dir| {
+            let staged_wallet = staging_dir.join(fingerprint);
+            fs::create_dir(&staged_wallet)?;
+            fs::write(staged_wallet.join("restored"), b"complete restore")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(data_dir.sub_path(fingerprint).join("restored")).unwrap(),
+            b"complete restore"
+        );
+    }
+
+    #[test]
+    fn failed_cleanup_preserves_restore_error_and_blocks_opening() {
+        let data_dir = PrivateDataDir::new();
+        let fingerprint = "abcd1234";
+        let wallet_dir = data_dir.sub_path(fingerprint);
+        let marker = wallet_dir.join(core::WALLET_RESTORE_MARKER);
+        let result = with_restore_dir(&data_dir.string(), fingerprint, |_| {
+            // Inject a cleanup error without relying on platform permissions or file sharing.
+            // remove_file cannot remove a directory, so cleanup cannot remove this marker.
+            fs::remove_file(&marker)?;
+            fs::create_dir(&marker)?;
+            Err(Error::Internal {
+                details: s!("original restore failure"),
+            })
+        });
+        assert_matches!(result, Err(Error::Internal { details }) if details == "original restore failure");
+        assert!(marker.exists());
+        let error = Wallet::load(&data_dir.string(), fingerprint, None)
+            .err()
+            .unwrap();
+        assert_matches!(error, Error::WalletRestoreIncomplete { .. });
+
+        // Remove the injected obstruction; the next restore can recover using the marker.
+        fs::remove_dir(&marker).unwrap();
+        fs::write(&marker, b"").unwrap();
+        with_restore_dir(&data_dir.string(), fingerprint, |staging_dir| {
+            fs::create_dir(staging_dir.join(fingerprint))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!marker.exists());
+        assert_eq!(fs::read_dir(&wallet_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_restore_lock_allows_retry() {
+        let data_dir = PrivateDataDir::new();
+        let fingerprint = "abcd1234";
+        let lock_path = data_dir.sub_path(fingerprint).join(WALLET_LOCK_FILE);
+        fs::create_dir_all(&lock_path).unwrap();
+        let result = with_restore_dir(&data_dir.string(), fingerprint, |_| {
+            panic!("failed locking must not extract files")
+        });
+        assert_matches!(result, Err(Error::IO { .. }));
+        // Repair the invalid lockfile, leaving the directory created by the failed attempt.
+        fs::remove_dir(&lock_path).unwrap();
+        with_restore_dir(&data_dir.string(), fingerprint, |staging_dir| {
+            fs::create_dir(staging_dir.join(fingerprint))?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn interrupted_publication_blocks_constructors_and_allows_retry() {
+        let data_dir = PrivateDataDir::new();
+        let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+        let wallet_keys = SinglesigKeys::from_keys(&keys, None);
+        let wallet_dir = data_dir.sub_path(&keys.master_fingerprint);
+        fs::create_dir_all(wallet_dir.join("partial/nested")).unwrap();
+        // Simulate process exit after moving only part of the staged wallet into place.
+        fs::write(wallet_dir.join(core::WALLET_RESTORE_MARKER), b"").unwrap();
+        fs::write(wallet_dir.join(WALLET_LOCK_FILE), b"persistent lockfile").unwrap();
+        let manifest_path = wallet_dir.join(core::WALLET_MANIFEST_FILE);
+        fs::write(&manifest_path, b"must not be read").unwrap();
+        let error = Wallet::new(data_dir.wallet_data(), wallet_keys.clone())
+            .err()
+            .unwrap();
+        assert_matches!(error, Error::WalletRestoreIncomplete { .. });
+        let error = Wallet::load(&data_dir.string(), &keys.master_fingerprint, None)
+            .err()
+            .unwrap();
+        assert_matches!(error, Error::WalletRestoreIncomplete { .. });
+        assert_eq!(fs::read(&manifest_path).unwrap(), b"must not be read");
+
+        with_restore_dir(
+            &data_dir.string(),
+            &keys.master_fingerprint,
+            |staging_dir| {
+                assert!(!manifest_path.exists());
+                assert!(!wallet_dir.join("partial").exists());
+                let staged_wallet = staging_dir.join(&keys.master_fingerprint);
+                fs::create_dir(&staged_wallet)?;
+                fs::write(staged_wallet.join("restored"), b"complete restore")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!wallet_dir.join(core::WALLET_RESTORE_MARKER).exists());
+        assert_eq!(
+            fs::read(wallet_dir.join(WALLET_LOCK_FILE)).unwrap(),
+            b"persistent lockfile"
+        );
+        let _wallet = Wallet::new(data_dir.wallet_data(), wallet_keys).unwrap();
+        assert_eq!(
+            fs::read(wallet_dir.join("restored")).unwrap(),
+            b"complete restore"
+        );
+    }
+
+    #[test]
+    fn failed_publication_cleans_destination_and_allows_retry() {
+        let data_dir = PrivateDataDir::new();
+        let fingerprint = "abcd1234";
+        let wallet_dir = data_dir.sub_path(fingerprint);
+        let result = with_restore_dir(&data_dir.string(), fingerprint, |staging_dir| {
+            let staged_wallet = staging_dir.join(fingerprint);
+            fs::create_dir(&staged_wallet)?;
+            fs::write(staged_wallet.join("payload"), b"restored data")?;
+            fs::create_dir(staged_wallet.join("conflict"))?;
+            // Inject an I/O failure: rename cannot replace a nonempty directory.
+            fs::create_dir(wallet_dir.join("conflict"))?;
+            fs::write(wallet_dir.join("conflict/child"), b"rename must fail")?;
+            Ok(())
+        });
+        assert_matches!(result, Err(Error::IO { .. }));
+        assert_eq!(fs::read_dir(&wallet_dir).unwrap().count(), 1);
+        assert!(wallet_dir.join(WALLET_LOCK_FILE).exists());
+        with_restore_dir(&data_dir.string(), fingerprint, |staging_dir| {
+            fs::create_dir(staging_dir.join(fingerprint))?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_unzip_does_not_publish_a_partial_wallet() {
+        let data_dir = PrivateDataDir::new();
+        let wallet = data_dir.wallet(true, None);
+        let fingerprint = wallet.get_keys().master_fingerprint;
+        let manifest = fs::read(wallet.get_wallet_dir().join(core::WALLET_MANIFEST_FILE)).unwrap();
+        let archive_path = data_dir.sub_path("backup.zip");
+        let backup_path = data_dir.sub_path("backup.rgb-lib_backup");
+        let target_dir = data_dir.sub_path("restore");
+
+        for fail in [true, false] {
+            let mut archive = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            archive
+                .add_directory(format!("{fingerprint}/"), SimpleFileOptions::default())
+                .unwrap();
+            archive
+                .start_file(
+                    format!("{fingerprint}/{}", core::WALLET_MANIFEST_FILE),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            archive.write_all(&manifest).unwrap();
+            archive
+                .start_file(
+                    format!("{fingerprint}/payload"),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            archive.write_all(b"restored data").unwrap();
+            if fail {
+                // This passes archive validation but fails extraction after writing the manifest.
+                archive
+                    .start_file(
+                        format!("{fingerprint}/payload/child"),
+                        SimpleFileOptions::default(),
+                    )
+                    .unwrap();
+                archive
+                    .write_all(b"cannot create a child of a file")
+                    .unwrap();
+            }
+            archive.finish().unwrap();
+            package_backup(&archive_path, &backup_path);
+            let result = restore_backup(
+                backup_path.to_str().unwrap(),
+                "password",
+                target_dir.to_str().unwrap(),
+            );
+            let wallet_dir = target_dir.join(&fingerprint);
+            if fail {
+                assert_matches!(result, Err(Error::IO { .. }));
+                assert_eq!(fs::read_dir(&wallet_dir).unwrap().count(), 1);
+                assert!(wallet_dir.join(WALLET_LOCK_FILE).exists());
+                let error = Wallet::load(target_dir.to_str().unwrap(), &fingerprint, None)
+                    .err()
+                    .unwrap();
+                assert_matches!(error, Error::InexistentWalletManifest { .. });
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    fs::read(wallet_dir.join(core::WALLET_MANIFEST_FILE)).unwrap(),
+                    manifest
+                );
+                assert_eq!(
+                    fs::read(wallet_dir.join("payload")).unwrap(),
+                    b"restored data"
+                );
+            }
+            // Apart from restore logs, only the destination wallet remains.
+            assert!(fs::read_dir(&target_dir).unwrap().all(|entry| {
+                let entry = entry.unwrap();
+                !entry.file_type().unwrap().is_dir() || entry.file_name() == fingerprint.as_str()
+            }));
+        }
+    }
+
+    #[test]
+    fn restore_archive_must_stay_inside_the_locked_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("backup.zip");
+        for name in [
+            "other/file",
+            "abcd1234x/file",
+            "abcd1234",
+            "abcd1234/../other/file",
+            "abcd1234/wallet.lock",
+            "abcd1234/wallet.lock/child",
+            "abcd1234/WALLET.LOCK",
+            "abcd1234/Wallet.Lock/child",
+            "abcd1234/restore.in_progress",
+            "abcd1234/RESTORE.IN_PROGRESS/child",
+        ] {
+            let mut archive = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            archive
+                .add_directory("abcd1234/", SimpleFileOptions::default())
+                .unwrap();
+            archive
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(b"must not be restored").unwrap();
+            archive.finish().unwrap();
+            let result = validate_restore_archive(&archive_path, "abcd1234");
+            assert_matches!(result, Err(Error::InvalidFilePath { .. }));
+        }
+    }
+
+    #[test]
+    fn restore_archive_only_requires_manifest_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("backup.zip");
+        for fingerprint in ["abcd1234", "different"] {
+            let mut archive = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            archive
+                .add_directory("abcd1234/", SimpleFileOptions::default())
+                .unwrap();
+            archive
+                .start_file(
+                    "abcd1234/wallet_manifest.json",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            // A future manifest can rename settings without changing its wallet identity.
+            serde_json::to_writer(
+                &mut archive,
+                &serde_json::json!({
+                    "version": u8::MAX,
+                    "master_fingerprint": fingerprint,
+                    "future_setting": true,
+                }),
+            )
+            .unwrap();
+            archive.finish().unwrap();
+
+            let result = validate_restore_archive(&archive_path, "abcd1234");
+            if fingerprint == "abcd1234" {
+                result.unwrap();
+            } else {
+                assert_matches!(result, Err(Error::FingerprintMismatch));
+            }
+        }
+    }
+
+    #[test]
+    fn restore_checks_manifest_before_extracting() {
+        let data_dir = PrivateDataDir::new();
+        let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+        let mut manifest = core::WalletManifest::new(
+            &data_dir.wallet_data(),
+            &SinglesigKeys::from_keys(&keys, None),
+        );
+        let archive_path = data_dir.sub_path("backup.zip");
+        for fingerprint in [&keys.master_fingerprint, "different"] {
+            manifest.master_fingerprint = fingerprint.to_string();
+            let mut archive = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            archive
+                .add_directory(
+                    format!("{}/", keys.master_fingerprint),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            archive
+                .start_file(
+                    format!("{}/{}", keys.master_fingerprint, core::WALLET_MANIFEST_FILE),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            serde_json::to_writer(&mut archive, &manifest).unwrap();
+            archive.finish().unwrap();
+
+            let result = validate_restore_archive(&archive_path, &keys.master_fingerprint);
+            if fingerprint == keys.master_fingerprint {
+                result.unwrap();
+            } else {
+                assert_matches!(result, Err(Error::FingerprintMismatch));
+            }
+        }
+
+        // Package the mismatched archive as a real backup and check the public restore path.
+        let backup_path = data_dir.sub_path("backup.rgb-lib_backup");
+        package_backup(&archive_path, &backup_path);
+        let target_dir = data_dir.sub_path("restore");
+        let result = restore_backup(
+            backup_path.to_str().unwrap(),
+            "password",
+            target_dir.to_str().unwrap(),
+        );
+        assert_matches!(result, Err(Error::FingerprintMismatch));
+        assert!(!target_dir.join(&keys.master_fingerprint).exists());
+    }
+
+    #[test]
+    fn zip_dir_missing_source() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let source = tempdir.path().join("missing");
+        let archive = tempdir.path().join("backup.zip");
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let result = zip_dir(&source, &archive, false, &logger);
+        assert!(matches!(result, Err(Error::IO { details }) if details.contains("missing")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_dir_unreadable_directory() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let source = tempdir.path().join("source");
+        let unreadable = source.join("unreadable");
+        fs::create_dir_all(&unreadable).unwrap();
+        fs::write(unreadable.join("contents"), b"must not be silently omitted").unwrap();
+        let permissions = fs::metadata(&unreadable).unwrap().permissions();
+        let _guard = RestorePermissions(&unreadable, permissions);
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Permission bits are not enforced for privileged users (root or CAP_DAC_OVERRIDE).
+        if fs::read_dir(&unreadable).is_ok() {
+            return;
+        }
+
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let result = zip_dir(&source, &tempdir.path().join("backup.zip"), false, &logger);
+        assert!(matches!(result, Err(Error::IO { details }) if details.contains("unreadable")));
+    }
+
+    #[test]
+    fn zip_zstd_round_trip() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let source = tempdir.path().join("wallet-fingerprint");
+        fs::create_dir_all(source.join("nested/empty")).unwrap();
+        // larger than the zip_dir copy buffer, so it gets written in multiple chunks
+        let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(source.join("nested/payload"), &payload).unwrap();
+        fs::write(source.join(LOG_FILE), b"must not be archived").unwrap();
+        fs::write(source.join(WALLET_LOCK_FILE), b"runtime ownership only").unwrap();
+        fs::write(source.join("WALLET.LOCK"), b"runtime ownership only").unwrap();
+        fs::write(
+            source.join(core::WALLET_RESTORE_MARKER),
+            b"runtime state only",
+        )
+        .unwrap();
+        fs::write(source.join("RESTORE.IN_PROGRESS"), b"runtime state only").unwrap();
+        let archive_path = tempdir.path().join("backup.zip");
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+
+        zip_dir(&source, &archive_path, true, &logger).unwrap();
+        // Legacy backups without a manifest can still be restored.
+        validate_restore_archive(&archive_path, "wallet-fingerprint").unwrap();
+
+        // archive contains the wallet dir (empty dirs included), without the log file
+        {
+            let mut archive = ZipArchive::new(fs::File::open(&archive_path).unwrap()).unwrap();
+            let mut names = archive
+                .file_names()
+                .map(|n| n.unwrap().into_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "wallet-fingerprint/",
+                    "wallet-fingerprint/nested/",
+                    "wallet-fingerprint/nested/empty/",
+                    "wallet-fingerprint/nested/payload",
+                ]
+            );
+            let entry = archive
+                .by_name("wallet-fingerprint/nested/payload")
+                .unwrap();
+            assert_eq!(entry.compression(), zip::CompressionMethod::Zstd);
+        }
+        assert_eq!(
+            get_fingerprint_from_zip(&archive_path).unwrap(),
+            "wallet-fingerprint"
+        );
+
+        let output = tempdir.path().join("restored");
+        unzip(&archive_path, &output, &logger).unwrap();
+        assert_eq!(
+            fs::read(output.join("wallet-fingerprint/nested/payload")).unwrap(),
+            payload
+        );
+        assert!(output.join("wallet-fingerprint/nested/empty").is_dir());
+        assert!(!output.join("wallet-fingerprint").join(LOG_FILE).exists());
+        assert!(
+            !output
+                .join("wallet-fingerprint")
+                .join(WALLET_LOCK_FILE)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn unzip_stays_inside_output_dir() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let archive_path = tempdir.path().join("malicious.zip");
+        let mut zip = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+        for name in [
+            "../escaped",
+            "safe/../../escaped_nested",
+            "/absolute",
+            "safe/file",
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(name.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+
+        let output = tempdir.path().join("restored");
+        unzip(&archive_path, &output, &logger).unwrap();
+
+        // entries escaping the output dir are skipped
+        assert!(!tempdir.path().join("escaped").exists());
+        assert!(!tempdir.path().join("escaped_nested").exists());
+        // absolute paths are made relative to the output dir
+        assert_eq!(fs::read(output.join("absolute")).unwrap(), b"/absolute");
+        assert_eq!(fs::read(output.join("safe/file")).unwrap(), b"safe/file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_publication_sync_failure_leaves_recoverable_marker() {
+        let data_dir = PrivateDataDir::new();
+        let fingerprint = "abcd1234";
+        let wallet_dir = data_dir.sub_path(fingerprint);
+        fs::create_dir(&wallet_dir).unwrap();
+        let permissions = fs::metadata(&wallet_dir).unwrap().permissions();
+        let guard = RestorePermissions(&wallet_dir, permissions.clone());
+        let restricted_permissions = fs::Permissions::from_mode(0o311);
+        fs::set_permissions(&wallet_dir, restricted_permissions.clone()).unwrap();
+        // privileged users can still read directories without read permission
+        if fs::File::open(&wallet_dir).is_ok() {
+            return;
+        }
+        fs::set_permissions(&wallet_dir, permissions).unwrap();
+
+        let result = with_restore_dir(&data_dir.string(), fingerprint, |staging_dir| {
+            let staged_wallet = staging_dir.join(fingerprint);
+            fs::create_dir(&staged_wallet)?;
+            fs::write(staged_wallet.join("published"), b"restore payload")?;
+            // allow publication, but prevent opening the wallet directory for its final sync
+            fs::set_permissions(&wallet_dir, restricted_permissions)?;
+            Ok(())
+        });
+        assert_matches!(result, Err(Error::IO { .. }));
+        assert_eq!(
+            fs::read(wallet_dir.join("published")).unwrap(),
+            b"restore payload"
+        );
+        assert!(wallet_dir.join(core::WALLET_RESTORE_MARKER).is_file());
+
+        drop(guard);
+        with_restore_dir(&data_dir.string(), fingerprint, |staging_dir| {
+            let staged_wallet = staging_dir.join(fingerprint);
+            fs::create_dir(&staged_wallet)?;
+            fs::write(staged_wallet.join("retried"), b"complete restore")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!wallet_dir.join("published").exists());
+        assert_eq!(
+            fs::read(wallet_dir.join("retried")).unwrap(),
+            b"complete restore"
+        );
+        assert!(!wallet_dir.join(core::WALLET_RESTORE_MARKER).exists());
+    }
 }

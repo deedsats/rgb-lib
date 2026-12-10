@@ -4,6 +4,12 @@
 
 use super::*;
 
+/// Max size, in bytes, of a contract consignment file accepted by
+/// [`import_contract`](Wallet::import_contract), so that a hostile one, which could be arbitrarily
+/// big, is refused before being loaded into memory and validated. The current schemas allow a
+/// genesis of about 8MB (IFA), so this covers them with room for bigger future ones.
+pub(crate) const MAX_CONTRACT_SIZE: u64 = 16 * 1024 * 1024;
+
 /// Keys for the singlesig wallet.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "camel_case", serde(rename_all = "camelCase"))]
@@ -95,8 +101,12 @@ impl SinglesigKeys {
 ///
 /// Can be obtained with the [`Wallet::new`] method.
 pub struct Wallet {
+    // state shared with the multisig wallet (data, logger, DB, BDK wallet, online data)
     pub(crate) internals: WalletInternals,
+    // keys the wallet was created with, the mnemonic is missing for a watch-only wallet
     pub(crate) keys: SinglesigKeys,
+    // colored and vanilla signers, empty for a watch-only wallet
+    signers: [SignersContainer; 2],
 }
 
 impl WalletCore for Wallet {
@@ -113,7 +123,7 @@ impl WalletBackup for Wallet {}
 
 impl WalletOffline for Wallet {}
 
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl WalletOnline for Wallet {
     fn wallet_specific_consistency_checks(&mut self, txn: &DbTxn) -> Result<(), Error> {
         self.sync_wallet(
@@ -147,8 +157,35 @@ impl WalletOnline for Wallet {
             .map(|u| u.outpoint().to_string())
             .collect();
         let db_utxos: HashSet<String> = HashSet::from_iter(db_utxos);
-        let diff = db_utxos.difference(&bdk_utxos);
-        if diff.clone().count() > 0 {
+        // the TX of an outgoing transfer waiting for the counterparty may have been broadcast by
+        // a recipient, which leaves its inputs unspent in the DB until the next refresh
+        let waiting_counterparty_txids: HashSet<String> = txn
+            .iter_batch_transfers()?
+            .into_iter()
+            .filter(|bt| !bt.incoming && bt.status == TransferStatus::WaitingCounterparty)
+            .filter_map(|bt| bt.txid)
+            .collect();
+        let spent_by_own_transfers: HashSet<String> = self
+            .bdk_wallet()
+            .transactions()
+            .filter(|wallet_tx| {
+                waiting_counterparty_txids.contains(&wallet_tx.tx_node.txid.to_string())
+            })
+            .flat_map(|wallet_tx| {
+                wallet_tx
+                    .tx_node
+                    .tx
+                    .input
+                    .iter()
+                    .map(|i| i.previous_output.to_string())
+                    .collect::<Vec<String>>()
+            })
+            .collect();
+        let diff: Vec<&String> = db_utxos
+            .difference(&bdk_utxos)
+            .filter(|o| !spent_by_own_transfers.contains(*o))
+            .collect();
+        if !diff.is_empty() {
             return Err(Error::Inconsistency {
                 details: format!("spent bitcoins with another wallet: {diff:?}"),
             });
@@ -161,43 +198,108 @@ impl WalletOnline for Wallet {
 impl RgbWalletOpsOffline for Wallet {}
 
 /// Common online APIs of the wallet.
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl RgbWalletOpsOnline for Wallet {}
 
 /// Offline APIs of the wallet.
 impl Wallet {
     /// Create a new RGB singlesig wallet based on the provided [`WalletData`] and
     /// [`SinglesigKeys`].
+    ///
+    /// Returns [`Error::WalletAlreadyOpen`] if another instance owns the directory.
+    /// Returns [`Error::WalletRestoreIncomplete`] if an interrupted restore needs to be retried.
     pub fn new(wallet_data: WalletData, keys: SinglesigKeys) -> Result<Self, Error> {
+        let descriptors = keys.build_descriptors(&wallet_data.bitcoin_network)?;
+        if wallet_data.max_allocations_per_utxo == 0 {
+            return Err(Error::NoMaxAllocationsPerUtxo);
+        }
+        let (wallet_dir, directory_lock) =
+            lock_wallet_dir(&wallet_data.data_dir, &keys.master_fingerprint, true)?;
+        Self::new_locked(wallet_data, keys, wallet_dir, directory_lock, descriptors)
+    }
+
+    fn new_locked(
+        wallet_data: WalletData,
+        keys: SinglesigKeys,
+        wallet_dir: PathBuf,
+        directory_lock: fs::File,
+        descriptors: (WalletDescriptors, bool),
+    ) -> Result<Self, Error> {
         let wdata = wallet_data.clone();
 
         // wallet keys
-        let (descs, watch_only) = keys.build_descriptors(&wdata.bitcoin_network)?;
+        let (descs, watch_only) = descriptors;
 
         // wallet directory and file logging setup
-        let (wallet_dir, logger, _logger_guard) =
-            setup_new_wallet(&wallet_data, &keys.master_fingerprint)?;
+        let (logger, _logger_guard) = setup_new_wallet(&wallet_data, &wallet_dir)?;
 
         // reject settings the wallet wasn't created with before any of them reaches the database
         WalletManifest::check_settings_unchanged(&wallet_dir, &wallet_data, &keys)?;
+        // address reuse can only be turned on when the wallet is created: an existing wallet without
+        // a manifest (from before manifest support) was created without it
+        if !WalletManifest::exists(&wallet_dir) && db_exists(&wallet_dir) {
+            for (setting, value) in [
+                ("address_reuse_vanilla", wdata.address_reuse_vanilla),
+                (
+                    "address_reuse_colored_auto",
+                    wdata.address_reuse_colored_auto,
+                ),
+            ] {
+                if value {
+                    return Err(Error::WalletSettingMismatch {
+                        setting: setting.to_string(),
+                        expected: format!("{:?}", false),
+                        provided: format!("{:?}", true),
+                    });
+                }
+            }
+        }
 
         // setup rgb-lib DB
         let database = setup_db(&wallet_dir)?;
 
         // setup the BDK wallet, persisting its data inside the rgb-lib DB
-        let txn = database.begin_transaction()?;
         let bdk_wallet = setup_bdk(
-            &txn,
+            &database,
             &wallet_dir,
-            descs.colored,
-            descs.vanilla,
-            watch_only,
+            descs.colored.clone(),
+            descs.vanilla.clone(),
             wdata.bitcoin_network,
         )?;
-        txn.commit()?;
+
+        // migrate any legacy filesystem RGB data into the DB (one-time, no-op otherwise)
+        migrate_rgb_fs_to_db(&wallet_dir, &database)?;
+
+        // keep the signing keys outside the BDK wallet
+        let signers = if watch_only {
+            Default::default()
+        } else {
+            let network_kind = wdata.bitcoin_network.network_kind();
+            let secp = bdk_wallet.secp_ctx();
+            let build_signers = |desc: &str, keychain| -> Result<SignersContainer, Error> {
+                let (_, keymap) = desc
+                    .into_wallet_descriptor(secp, network_kind)
+                    .map_err(InternalError::from)?;
+                Ok(SignersContainer::build(
+                    keymap,
+                    bdk_wallet.public_descriptor(keychain),
+                    secp,
+                ))
+            };
+            [
+                build_signers(&descs.colored, KeychainKind::External)?,
+                build_signers(&descs.vanilla, KeychainKind::Internal)?,
+            ]
+        };
 
         // setup RGB
-        setup_rgb(&wallet_dir, wdata.supported_schemas, wdata.bitcoin_network)?;
+        setup_rgb(
+            &database,
+            wdata.supported_schemas,
+            wdata.bitcoin_network,
+            wdata.allow_reckless_schemas,
+            &logger,
+        )?;
 
         // persist the settings needed to load the wallet back
         WalletManifest::new(&wallet_data, &keys).write(&wallet_dir)?;
@@ -212,10 +314,12 @@ impl Wallet {
                 wallet_dir,
                 bdk_wallet,
                 bdk_pending: Arc::new(Mutex::new(ChangeSet::default())),
-                #[cfg(any(feature = "electrum", feature = "esplora"))]
+                #[cfg(feature = "_online")]
                 online_data: None,
+                _directory_lock: directory_lock,
             },
             keys,
+            signers,
         })
     }
 
@@ -228,16 +332,18 @@ impl Wallet {
     ///
     /// Wallets created before manifest support, or never opened with [`Wallet::new`] since, have
     /// no manifest and cannot be loaded; call [`Wallet::new`] once to write one.
+    ///
+    /// The directory is locked before checking the manifest. If the directory exists, this may
+    /// create a persistent `wallet.lock` file even when loading fails.
+    ///
+    /// Returns [`Error::WalletAlreadyOpen`] if another instance owns the directory.
+    /// Returns [`Error::WalletRestoreIncomplete`] if an interrupted restore needs to be retried.
     pub fn load(
         data_dir: &str,
         master_fingerprint: &str,
         mnemonic: Option<String>,
     ) -> Result<Self, Error> {
-        let data_dir_path = Path::new(data_dir);
-        if !data_dir_path.exists() {
-            return Err(Error::InexistentDataDir);
-        }
-        let wallet_dir = fs::canonicalize(data_dir_path)?.join(master_fingerprint);
+        let (wallet_dir, directory_lock) = lock_wallet_dir(data_dir, master_fingerprint, false)?;
         let manifest = WalletManifest::read(&wallet_dir)?;
         // a manifest reached via a renamed wallet directory would make `new` set up a second,
         // unrelated wallet at the fingerprint the manifest names
@@ -245,7 +351,8 @@ impl Wallet {
             return Err(Error::FingerprintMismatch);
         }
         let (wallet_data, keys) = manifest.into_parts(data_dir.to_string(), mnemonic);
-        Self::new(wallet_data, keys)
+        let descriptors = keys.build_descriptors(&wallet_data.bitcoin_network)?;
+        Self::new_locked(wallet_data, keys, wallet_dir, directory_lock, descriptors)
     }
 
     /// Return the bitcoin keys of the wallet.
@@ -267,8 +374,9 @@ impl Wallet {
         sign_options: Option<SignOptions>,
     ) -> Result<(), Error> {
         let sign_options = sign_options.unwrap_or_default();
+        let [colored, vanilla] = &self.signers;
         self.bdk_wallet()
-            .sign(psbt, sign_options)
+            .sign_with_signers(psbt, &[colored, vanilla], sign_options)
             .map_err(InternalError::from)?;
         Ok(())
     }
@@ -286,10 +394,11 @@ impl Wallet {
         Ok(psbt.to_string())
     }
 
-    /// Return a new Bitcoin address from the vanilla wallet.
+    /// Return a new Bitcoin address from the vanilla wallet, or always the same one if the wallet
+    /// reuses its vanilla address (see [`WalletData::address_reuse_vanilla`]).
     pub fn get_address(&mut self) -> Result<String, Error> {
         info!(self.logger(), "Getting address...");
-        let address = self.get_new_addresses(KeychainKind::Internal, 1)?;
+        let address = self.get_output_address(KeychainKind::Internal)?;
         let txn = self.database().begin_transaction()?;
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
@@ -300,7 +409,12 @@ impl Wallet {
     /// List the pending vanilla transactions that have reserved TXOs in the wallet.
     ///
     /// A vanilla transaction becomes "pending" when the caller invokes a vanilla `_begin` method
-    /// (e.g. [`send_btc_begin`](Wallet::send_btc_begin)) with `dry_run = false`. The reserved
+    #[cfg_attr(
+        feature = "_online",
+        doc = "(e.g. [`send_btc_begin`](Wallet::send_btc_begin))"
+    )]
+    #[cfg_attr(not(feature = "_online"), doc = "(e.g. `send_btc_begin`)")]
+    /// with `dry_run = false`. The reserved
     /// TXOs are freed when the matching `_end` method is called or via
     /// [`abort_pending_vanilla_tx`](Wallet::abort_pending_vanilla_tx).
     pub fn list_pending_vanilla_txs(&self) -> Result<Vec<PendingVanillaTx>, Error> {
@@ -309,7 +423,7 @@ impl Wallet {
         let reserved_idxs: Vec<i32> = txn
             .iter_reserved_txos()?
             .into_iter()
-            .filter_map(|r| r.reserved_for)
+            .filter_map(|r| r.reserved_for_vanilla)
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -350,13 +464,104 @@ impl Wallet {
         Ok(())
     }
 
+    /// Import the RGB contract (no bundles, as exported by
+    /// [`export_contract`](Wallet::export_contract)) at the provided `contract_path`, making it
+    /// known to the wallet, with no allocations.
+    ///
+    /// The consignment is validated and its contract must not be already known to the wallet. A
+    /// file that isn't a contract consignment is refused with [`Error::InvalidContract`], one
+    /// larger than 16MB with [`Error::FileTooLarge`].
+    ///
+    /// Media of the contract is taken from the files already present in the wallet media directory,
+    /// falling back to the provided `media_file_paths` (matched by content hash). A contract
+    /// defining media that is neither already present nor provided cannot be imported.
+    pub fn import_contract(
+        &self,
+        contract_path: String,
+        media_file_paths: Vec<String>,
+    ) -> Result<(), Error> {
+        info!(self.logger(), "Importing contract...");
+        let invalid_file_path = || Error::InvalidFilePath {
+            file_path: contract_path.clone(),
+        };
+        // the size is checked on the opened file, which is then read only up to the max size
+        let contract_file = fs::File::open(&contract_path).map_err(|_| invalid_file_path())?;
+        let contract_file_metadata = contract_file.metadata()?;
+        if !contract_file_metadata.is_file() {
+            return Err(invalid_file_path());
+        }
+        if contract_file_metadata.len() > MAX_CONTRACT_SIZE {
+            return Err(Error::FileTooLarge {
+                file_path: contract_path,
+                max_size: MAX_CONTRACT_SIZE,
+            });
+        }
+        let contract = Contract::load(contract_file.take(MAX_CONTRACT_SIZE)).map_err(|_| {
+            Error::InvalidContract {
+                file_path: contract_path.clone(),
+            }
+        })?;
+        let asset_id = contract.contract_id().to_string();
+        let asset_schema: AssetSchema = contract.schema_id().try_into()?;
+        self.check_schema_support(&asset_schema)?;
+
+        let check_unknown = |txn: &DbTxn| match txn.get_asset(asset_id.clone())? {
+            Some(_) => Err(Error::AssetAlreadyKnown {
+                asset_id: asset_id.clone(),
+            }),
+            None => Ok(()),
+        };
+        // checked before validating, which can be slow, in its own transaction so that the DB isn't
+        // blocked while validating
+        let txn = self.database().begin_transaction()?;
+        check_unknown(&txn)?;
+        txn.commit()?;
+
+        // a contract has no witnesses nor claims
+        let validation_config = ValidationConfig {
+            chain_net: self.chain_net(),
+            ..Default::default()
+        };
+        let valid_contract = validate_consignment_internal(
+            &contract,
+            None,
+            &DumbResolver,
+            ClaimResolution::Resolver(None),
+            &validation_config,
+        )?;
+
+        let txn = self.database().begin_transaction()?;
+        // checked again, as the contract might have been imported while validating
+        check_unknown(&txn)?;
+        let mut stock = self.rgb_stock(&txn)?;
+        let attachments = self.extract_attachments(&stock, &valid_contract, asset_schema)?;
+        let Some(saved_media_paths) =
+            self.save_provided_attachments(attachments, &media_file_paths)?
+        else {
+            return Err(Error::InvalidAttachments {
+                details: s!("media defined by the contract was not provided"),
+            });
+        };
+        // the media saved above is removed if the contract then cannot be saved
+        let saved = self
+            .save_new_asset_internal(&txn, &mut stock, asset_schema, valid_contract, None)
+            .and_then(|_| self.update_backup_info(&txn, false))
+            .and_then(|_| txn.commit());
+        if let Err(e) = saved {
+            self.discard_media_files(&saved_media_paths);
+            return Err(e);
+        }
+        info!(self.logger(), "Import contract '{}' completed", asset_id);
+        Ok(())
+    }
+
     fn finalize_offline_issuance<T: IssuedAssetDetails>(
         &self,
         txn: &DbTxn,
         issue_data: &IssueData,
     ) -> Result<T, Error> {
-        let mut runtime = self.rgb_runtime()?;
-        let asset = self.import_and_save_contract(txn, issue_data, &mut runtime)?;
+        let mut stock = self.rgb_stock(txn)?;
+        let asset = self.import_and_save_contract(txn, issue_data, &mut stock)?;
         T::from_issuance(txn, self, &asset, issue_data)
     }
 
@@ -461,6 +666,17 @@ impl Wallet {
     ///
     /// The `inflation_amounts` can be empty. If provided the sum of its elements plus the sum of
     /// `amounts` cannot exceed the maximum `u64` value.
+    ///
+    /// If `link_right` is true, a link right is issued, on a separate UTXO, which can be spent
+    /// once to link to another contract (see
+    #[cfg_attr(feature = "_online", doc = "[`link`](Wallet::link)).")]
+    #[cfg_attr(not(feature = "_online"), doc = "`link`).")]
+    ///
+    /// The optional `linked_from_contract` is the ID of the contract this is linked from. The
+    /// wallet needs to know it, to check it can link to the contract being issued: its schema
+    /// needs to support links and it needs to be unlinked. Set `skip_contract_checks` to skip
+    /// these checks and link from a contract the wallet cannot check, e.g. one it doesn't know.
+    #[allow(clippy::too_many_arguments)]
     pub fn issue_asset_ifa(
         &self,
         ticker: String,
@@ -469,6 +685,9 @@ impl Wallet {
         amounts: Vec<u64>,
         inflation_amounts: Vec<u64>,
         reject_list_url: Option<String>,
+        link_right: bool,
+        linked_from_contract: Option<String>,
+        skip_contract_checks: bool,
     ) -> Result<AssetIFA, Error> {
         info!(self.logger(), "Issuing IFA...");
         let txn = self.database().begin_transaction()?;
@@ -480,6 +699,9 @@ impl Wallet {
             amounts,
             inflation_amounts,
             reject_list_url,
+            link_right,
+            linked_from_contract,
+            skip_contract_checks,
         )?;
         let res = self.finalize_offline_issuance(&txn, &issue_data)?;
         self.update_backup_info(&txn, false)?;
@@ -488,39 +710,143 @@ impl Wallet {
         Ok(res)
     }
 
+    /// Issue a new RGB BFA asset with the provided `ticker`, `name` and `precision`, bridging the
+    /// asset from the bridge contract at the provided `contract_address` on the EVM chain with
+    /// the provided EIP-155 `chain_id`, then return it.
+    ///
+    /// The initial supply is zero: assets enter circulation via mint operations (see
+    #[cfg_attr(feature = "_online", doc = "[`mint_begin`](Wallet::mint_begin)),")]
+    #[cfg_attr(not(feature = "_online"), doc = "`mint_begin`),")]
+    /// backed by tokens locked on the bridge contract.
+    ///
+    /// The bridge location (chain ID and contract address) is committed in the asset's genesis
+    /// and cannot be changed afterwards: mint operations and their validation use the EVM RPC
+    /// endpoint configured for that chain (see
+    #[cfg_attr(feature = "_online", doc = "[`OnlineOptions::evm_chains`]),")]
+    #[cfg_attr(not(feature = "_online"), doc = "`OnlineOptions::evm_chains`),")]
+    /// checking it is
+    /// actually on it.
+    ///
+    /// If a `reject_list_address` is provided, the asset commits to the reject list kept by the
+    /// `IRgbRejectList` contract at that address, on the same chain as the bridge. Transfers
+    /// are then checked against it, which needs the same EVM RPC endpoint.
+    ///
+    /// At least 1 mint right needs to be requested via `mint_rights`. Each one will be issued
+    /// as a separate allocation (on a separate UTXO that needs to be already available).
+    ///
+    /// If `link_right` is true, a link right is issued, on a separate UTXO, which can be spent
+    /// once to link to another contract (see
+    #[cfg_attr(feature = "_online", doc = "[`link`](Wallet::link)).")]
+    #[cfg_attr(not(feature = "_online"), doc = "`link`).")]
+    ///
+    /// The optional `linked_from_contract` is the ID of the contract this is linked from. The
+    /// wallet needs to know it, to check it can link to the contract being issued: its schema
+    /// needs to support links and it needs to be unlinked. Set `skip_contract_checks` to skip
+    /// these checks and link from a contract the wallet cannot check, e.g. one it doesn't know.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_asset_bfa(
+        &self,
+        ticker: String,
+        name: String,
+        precision: u8,
+        mint_rights: u8,
+        chain_id: u64,
+        contract_address: String,
+        reject_list_address: Option<String>,
+        link_right: bool,
+        linked_from_contract: Option<String>,
+        skip_contract_checks: bool,
+    ) -> Result<AssetBFA, Error> {
+        info!(self.logger(), "Issuing BFA...");
+        let txn = self.database().begin_transaction()?;
+        let issue_data = self.create_bfa_contract(
+            &txn,
+            ticker,
+            name,
+            precision,
+            mint_rights,
+            chain_id,
+            contract_address,
+            reject_list_address,
+            link_right,
+            linked_from_contract,
+            skip_contract_checks,
+        )?;
+        let res = self.finalize_offline_issuance(&txn, &issue_data)?;
+        self.update_backup_info(&txn, false)?;
+        txn.commit()?;
+        info!(self.logger(), "Issue asset BFA completed");
+        Ok(res)
+    }
+
     /// Blind an UTXO to receive RGB assets and return the resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
+    ///
+    /// A UTXO holds at most one mint right of an asset: an invoice requesting one
+    /// ([`Assignment::MintRight`]) blinds a UTXO that doesn't hold one and isn't due to receive
+    /// one, and a transfer paying a mint right to a UTXO holding one (e.g. through an invoice
+    /// requesting [`Assignment::Any`]) is refused.
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
-    /// invoice and the transfer.
+    /// invoice and the transfer. An expiration more than [`MAX_EXPIRATION_SECS`] in the future is
+    /// refused.
+    ///
+    /// The `online` object is required when transport endpoints are provided, since the recipient
+    /// ID is reserved on their proxies, and can be `None` for the out-of-band exchange.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list can contain a maximum of 3 endpoints; strings specifying invalid endpoints
-    /// and duplicate ones will cause an error to be raised. A valid endpoint string encodes an
+    /// medium. The list can contain at most 1 endpoint, as each proxy enforces the invoice `quota`
+    /// on its own; strings specifying invalid endpoints will cause an error to be raised. A valid
+    /// endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`).
     /// Providing an empty list selects the out-of-band exchange: the invoice carries no transport
     /// endpoints and the consignment and ACK are exchanged out-of-band (see
-    /// [`provide_out_of_band_consignment`](Wallet::provide_out_of_band_consignment) and
-    /// [`provide_out_of_band_ack`](Wallet::provide_out_of_band_ack)), without using automated
+    #[cfg_attr(
+        feature = "_online",
+        doc = "[`provide_out_of_band_consignment`](Wallet::provide_out_of_band_consignment) and"
+    )]
+    #[cfg_attr(
+        not(feature = "_online"),
+        doc = "`provide_out_of_band_consignment` and"
+    )]
+    #[cfg_attr(
+        feature = "_online",
+        doc = "[`provide_out_of_band_ack`](Wallet::provide_out_of_band_ack)),"
+    )]
+    #[cfg_attr(not(feature = "_online"), doc = "`provide_out_of_band_ack`),")]
+    /// without using automated
     /// transport endpoints.
     ///
     /// The `min_confirmations` number determines the minimum number of confirmations needed for
     /// the transaction anchoring the transfer for it to be considered final and move (while
     /// refreshing) to the [`TransferStatus::Settled`] status.
+    ///
+    /// An optional `quota` (default 1) sets the number of transfers the invoice can receive. A
+    /// reusable invoice (quota greater than 1) requires transport endpoints. Each transfer received
+    /// after the first one gets a transfer of its own, which is created when refreshing. The
+    /// blinded UTXO keeps room for the transfers the invoice can still receive and cannot be spent
+    /// until a transfer posted before the invoice expiration can no longer be downloaded (the
+    /// expiration plus the longest retention grace among the proxies the invoice is reserved on).
     pub fn blind_receive(
         &mut self,
+        online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
+        encryption: Option<Encryption>,
+        quota: Option<u32>,
     ) -> Result<ReceiveData, Error> {
         info!(
             self.logger(),
@@ -531,11 +857,16 @@ impl Wallet {
         let txn = self.database().begin_transaction()?;
         let receive_data_internal = self.create_receive_data(
             &txn,
+            online,
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp as i64,
             transport_endpoints,
             RecipientType::Blind,
+            encryption,
+            quota.unwrap_or(1),
+            None,
         )?;
         let batch_transfer_idx =
             self.store_receive_transfer(&txn, &receive_data_internal, min_confirmations)?;
@@ -547,42 +878,94 @@ impl Wallet {
             recipient_id: receive_data_internal.recipient_id,
             expiration_timestamp: receive_data_internal.expiration_timestamp as u64,
             batch_transfer_idx,
+            public_key: hex::encode(&receive_data_internal.recipient_pubkey),
+            address: receive_data_internal.address,
         })
     }
 
     /// Create an address to receive RGB assets and return the resulting [`ReceiveData`].
     ///
     /// An optional asset ID can be specified, which will be embedded in the invoice, resulting in
-    /// the refusal of the transfer is the asset doesn't match.
+    /// the refusal of the transfer if the asset doesn't match.
     ///
-    /// An optional amount can be specified, which will be embedded in the invoice. It will not be
-    /// checked when accepting the transfer.
+    /// An optional amount can be specified, which will be embedded in the invoice. The received
+    /// amount is checked according to the `receive_amount_policy` (see [`ReceiveAmountPolicy`]).
+    /// Received assignments of a type other than the requested one are refused (unless
+    /// [`Assignment::Any`] is requested).
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
-    /// invoice and the transfer.
+    /// invoice and the transfer. An expiration more than [`MAX_EXPIRATION_SECS`] in the future is
+    /// refused.
+    ///
+    /// The `online` object is required when transport endpoints are provided, since the recipient
+    /// ID is reserved on their proxies, and can be `None` for the out-of-band exchange.
     ///
     /// Each endpoint in the provided `transport_endpoints` list will be used as RGB data exchange
-    /// medium. The list can contain a maximum of 3 endpoints; strings specifying invalid endpoints
-    /// and duplicate ones will cause an error to be raised. A valid endpoint string encodes an
+    /// medium. The list can contain at most 1 endpoint, as each proxy enforces the invoice `quota`
+    /// on its own; strings specifying invalid endpoints will cause an error to be raised. A valid
+    /// endpoint string encodes an
     /// [`RgbTransport`](https://docs.rs/rgb-invoicing/latest/rgbinvoice/enum.RgbTransport.html).
     /// At the moment the only supported variant is JsonRpc (e.g. `rpc://127.0.0.1` or
     /// `rpcs://example.com`).
     /// Providing an empty list selects the out-of-band exchange: the invoice carries no transport
     /// endpoints and the consignment and ACK are exchanged out-of-band (see
-    /// [`provide_out_of_band_consignment`](Wallet::provide_out_of_band_consignment) and
-    /// [`provide_out_of_band_ack`](Wallet::provide_out_of_band_ack)), without using automated
+    #[cfg_attr(
+        feature = "_online",
+        doc = "[`provide_out_of_band_consignment`](Wallet::provide_out_of_band_consignment) and"
+    )]
+    #[cfg_attr(
+        not(feature = "_online"),
+        doc = "`provide_out_of_band_consignment` and"
+    )]
+    #[cfg_attr(
+        feature = "_online",
+        doc = "[`provide_out_of_band_ack`](Wallet::provide_out_of_band_ack)),"
+    )]
+    #[cfg_attr(not(feature = "_online"), doc = "`provide_out_of_band_ack`),")]
+    /// without using automated
     /// transport endpoints.
     ///
     /// The `min_confirmations` number determines the minimum number of confirmations needed for
     /// the transaction anchoring the transfer for it to be considered final and move (while
     /// refreshing) to the [`TransferStatus::Settled`] status.
+    ///
+    /// An optional `quota` (default 1) sets the number of transfers the invoice can receive. A
+    /// reusable invoice (quota greater than 1) requires transport endpoints. Each transfer received
+    /// after the first one gets a transfer of its own, which is created when refreshing. Every
+    /// transfer to a reusable invoice uses a different seal blinding, derived from the keys of the
+    /// parties, which identifies the output paying it. The outputs paying a reusable invoice cannot
+    /// be spent until the transfer each pays has been accepted.
+    ///
+    /// An optional `address` reuses an address paid by earlier witness receives (e.g. to give a
+    /// user the same deposit address every time), instead of a new one. Its value is the
+    /// [`ReceiveData::address`] of an earlier witness receive. The address must be a revealed
+    /// address of the colored keychain and no earlier witness receive on it must have used the
+    /// out-of-band exchange, otherwise an [`Error::CannotReuseAddress`] is returned. Reusing an
+    /// address requires transport endpoints, otherwise an [`Error::UnsupportedAddressReuse`] is
+    /// returned. Each transfer paying it uses a different seal blinding, derived from the keys of
+    /// the parties, which identifies the output paying it. The invoices on the same address share
+    /// its recipient ID, so a sender can't pay more than one of them in the same batch (it would
+    /// get an [`Error::RecipientIDDuplicated`]).
+    ///
+    /// The wallet can't tell what a new output on a reused address carries until a transfer claims
+    /// it, except for the outputs the wallet creates for itself, which are registered before being
+    /// broadcast. Until then, the output can't be used in RGB operations: it can't receive
+    /// allocations and RGB sends can't spend it. It stays like this while any receive on the
+    /// address is pending, so an output no transfer claims (e.g. dust) is only released once no
+    /// receive on the address is pending: an address that always has a pending receive can keep
+    /// it unusable indefinitely. Reusing an address also links on-chain all the payments to it.
     pub fn witness_receive(
         &mut self,
+        online: Option<Online>,
         asset_id: Option<String>,
         assignment: Assignment,
+        receive_amount_policy: ReceiveAmountPolicy,
         expiration_timestamp: u64,
         transport_endpoints: Vec<String>,
         min_confirmations: u8,
+        encryption: Option<Encryption>,
+        quota: Option<u32>,
+        address: Option<String>,
     ) -> Result<ReceiveData, Error> {
         info!(
             self.logger(),
@@ -593,11 +976,16 @@ impl Wallet {
         let txn = self.database().begin_transaction()?;
         let receive_data_internal = self.create_receive_data(
             &txn,
+            online,
             asset_id,
             assignment,
+            receive_amount_policy,
             expiration_timestamp as i64,
             transport_endpoints,
             RecipientType::Witness,
+            encryption,
+            quota.unwrap_or(1),
+            address,
         )?;
         let batch_transfer_idx =
             self.store_receive_transfer(&txn, &receive_data_internal, min_confirmations)?;
@@ -609,6 +997,8 @@ impl Wallet {
             recipient_id: receive_data_internal.recipient_id,
             expiration_timestamp: receive_data_internal.expiration_timestamp as u64,
             batch_transfer_idx,
+            public_key: hex::encode(&receive_data_internal.recipient_pubkey),
+            address: receive_data_internal.address,
         })
     }
 
@@ -652,7 +1042,7 @@ impl Wallet {
             .bundled_witnesses()
             .last()
             .ok_or(Error::NoConsignment)?;
-        let tx = bundle.pub_witness.tx().ok_or(Error::NoConsignment)?;
+        let tx = &bundle.tx;
         let witness_txid = bundle.witness_id().to_string();
         let secp = Secp256k1::new();
 
@@ -747,35 +1137,34 @@ impl Wallet {
         // Assignments may seal to a pre-existing wallet UTXO instead of an output of the
         // witness TX (e.g. asset change). Those outpoints are referenced by seals carrying
         // an explicit TXID, so they are not covered by the witness TX loop above.
-        let mut runtime = self.rgb_runtime()?;
+        let txn = self.database().begin_transaction()?;
+        let mut stock = self.rgb_stock(&txn)?;
         let mut seen: HashSet<(String, u32)> = signatures
             .iter()
             .map(|s| (s.outpoint.txid.clone(), s.outpoint.vout))
             .collect();
         for KnownTransition { transition, .. } in bundle.bundle.known_transitions.iter() {
-            for (_, typed_assigns) in transition.assignments.iter() {
-                let mut seals = Vec::new();
-                for fungible_assignment in typed_assigns.as_fungible().iter() {
-                    match fungible_assignment {
-                        Assign::Revealed { seal, .. } => seals.push(*seal),
-                        Assign::ConfidentialSeal { seal, .. } => {
-                            if let Some(known_seal) = runtime.seal_secret(*seal).unwrap_or(None) {
-                                seals.push(known_seal);
-                            }
-                        }
-                    }
-                }
-                for structured_assignment in typed_assigns.as_structured().iter() {
-                    match structured_assignment {
-                        Assign::Revealed { seal, .. } => seals.push(*seal),
-                        Assign::ConfidentialSeal { seal, .. } => {
-                            if let Some(known_seal) = runtime.seal_secret(*seal).unwrap_or(None) {
-                                seals.push(known_seal);
-                            }
-                        }
-                    }
-                }
+            for typed_assigns in transition.assignments.values() {
+                let seals = typed_assigns
+                    .as_fungible()
+                    .iter()
+                    .map(|assignment| &assignment.seal)
+                    .chain(
+                        typed_assigns
+                            .as_structured()
+                            .iter()
+                            .map(|assignment| &assignment.seal),
+                    );
                 for seal in seals {
+                    let seal = match *seal {
+                        BuilderSeal::Revealed(seal) => seal,
+                        BuilderSeal::Concealed(secret) => {
+                            let Some(known_seal) = stock.seal_of_secret(secret)? else {
+                                continue;
+                            };
+                            known_seal
+                        }
+                    };
                     let TxPtr::Txid(seal_txid) = seal.txid else {
                         // seals on the witness TX are covered by the loop above
                         continue;
@@ -807,6 +1196,8 @@ impl Wallet {
                 }
             }
         }
+        drop(stock);
+        txn.commit()?;
 
         info!(self.logger(), "Prove asset ownership completed");
         Ok(signatures)
@@ -814,7 +1205,7 @@ impl Wallet {
 }
 
 /// Online APIs of the wallet.
-#[cfg(any(feature = "electrum", feature = "esplora"))]
+#[cfg(feature = "_online")]
 impl Wallet {
     pub(crate) fn watch_only(&self) -> bool {
         self.keys.mnemonic.is_none()
@@ -1032,6 +1423,7 @@ impl Wallet {
         fee_rate: u64,
         min_confirmations: u8,
         expiration_timestamp: u64,
+        sender_transport_endpoint: Option<String>,
     ) -> Result<OperationResult, Error> {
         info!(self.logger(), "Sending to: {:?}...", recipient_map);
         self.check_xprv()?;
@@ -1044,6 +1436,7 @@ impl Wallet {
             fee_rate,
             min_confirmations,
             Some(expiration_timestamp as i64),
+            sender_transport_endpoint,
             true,
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
@@ -1061,24 +1454,44 @@ impl Wallet {
     /// are provided, a batch transfer will be performed, meaning a single Bitcoin transaction will
     /// be used to move all assets to the respective recipients. Each asset being sent will result
     /// in the creation of a single consignment, which will then be posted to the RGB proxy server
-    /// for each of its recipients.
+    /// for each of its recipients. A recipient with no transport endpoints uses the out-of-band
+    /// exchange: its consignment is not posted anywhere and it doesn't need a public key, see
+    /// [`provide_out_of_band_ack`](Wallet::provide_out_of_band_ack).
+    ///
+    /// Mint rights ([`Assignment::MintRight`] recipients) can be duplicated: a single mint right
+    /// of the wallet is spent, however many of them are sent.
+    ///
+    /// The mint rights moved along by spending the UTXOs holding them go each to a UTXO without
+    /// one, as a UTXO holds at most one mint right of an asset: the RGB change, if it can take it,
+    /// otherwise another UTXO, erroring with [`Error::InsufficientAllocationSlots`] if none is
+    /// available.
     ///
     /// If `donation` is true, the resulting transaction will be broadcast (by
     /// [`send_end`](Wallet::send_end)) as soon as it's ready, without the need for recipients to
     /// ACK the transfer.
     /// If `donation` is false, all recipients will need to ACK the transfer before the transaction
-    /// is broadcast.
+    /// is broadcast. Such a transfer cannot mix proxy and out-of-band recipients, as the sender
+    /// proxy would release the signed transaction to the proxy recipients without waiting for the
+    /// out-of-band ACKs: an [`Error::InvalidTransportEndpoints`] is returned if it does. This is a
+    /// temporary limitation, which a future release is expected to lift.
     ///
     /// The `min_confirmations` number determines the minimum number of confirmations needed for
     /// the transaction anchoring the transfer for it to be considered final and move (while
     /// refreshing) to the [`TransferStatus::Settled`] status.
     ///
     /// An expiration UTC timestamp must be specified, which will set the expiration of the
-    /// transfer. This should be set to the same value specified by the recipient's invoice, so
-    /// that sender and recipient enforce the same deadline; once it passes, the recipient is
-    /// allowed to fail the transfer and the sender will avoid broadcasting it even if a late ACK is
-    /// received. In case of a batch transfer, set it to the minimum (earliest) expiration across
-    /// the recipients' invoices.
+    /// transfer: once it passes, the sender will avoid broadcasting it even if a late ACK is
+    /// received. It must be at least 5 minutes in the future, the clock skew the proxy tolerates
+    /// on timestamps, so that it cannot already be past on the sender proxy's clock. For
+    /// recipients with transport endpoints, it must also be at least 10 minutes (twice that
+    /// tolerance) before the earliest of their invoice expirations, so the TX can only be released
+    /// while they are still waiting for it, even with skewed clocks: their invoices therefore need
+    /// at least 15 minutes left. It must not be more than [`MAX_EXPIRATION_SECS`] in the future.
+    /// [`Error::InvalidExpiration`] is returned otherwise.
+    ///
+    /// The `sender_transport_endpoint` is the sender's own proxy, where recipients post their ACK
+    /// and the signed transaction is released. It is required when at least one recipient has
+    /// transport endpoints and can be `None` when every recipient uses the out-of-band exchange.
     ///
     /// If `dry_run` is true, the wallet does not persist the transfer in
     /// [`TransferStatus::Initiated`]. The returned [`SendBeginResult::batch_transfer_idx`] is None
@@ -1103,6 +1516,7 @@ impl Wallet {
         fee_rate: u64,
         min_confirmations: u8,
         expiration_timestamp: u64,
+        sender_transport_endpoint: Option<String>,
         dry_run: bool,
     ) -> Result<SendBeginResult, Error> {
         info!(self.logger(), "Sending (begin) to: {:?}...", recipient_map);
@@ -1115,6 +1529,7 @@ impl Wallet {
             fee_rate,
             min_confirmations,
             Some(expiration_timestamp as i64),
+            sender_transport_endpoint,
             dry_run,
         )?;
         if !dry_run {
@@ -1145,6 +1560,11 @@ impl Wallet {
     /// have already been signed.
     ///
     /// This doesn't require the wallet to have private keys.
+    ///
+    /// If a consignment cannot be posted, the error telling why is returned and the sender proxy
+    /// is asked to revoke the signed transaction. Once that's done the send can no longer
+    /// complete and a new one is needed: any later attempt to end the same send returns
+    /// [`Error::SendCancelled`].
     ///
     /// Returns a [`OperationResult`].
     pub fn send_end(
@@ -1183,7 +1603,9 @@ impl Wallet {
     /// On success, if a signed witness transaction is found it is broadcast and the transfer moves
     /// to [`TransferStatus::WaitingConfirmations`], otherwise it moves to
     /// [`TransferStatus::WaitingBroadcast`], leaving the ACK to be communicated to the sender
-    /// out-of-band. An invalid consignment fails the transfer locally, without any proxy NACK.
+    /// out-of-band. An invalid consignment fails the transfer locally, without any proxy NACK, and
+    /// so does a mint, as mints are only received through proxies (see
+    /// [`get_received_mint`](Wallet::get_received_mint)).
     pub fn provide_out_of_band_consignment(
         &mut self,
         online: Online,
@@ -1205,10 +1627,18 @@ impl Wallet {
     /// [`TransferStatus::WaitingCounterparty`] batch transfer, identified by its `recipient_id`,
     /// after the ACK has been received out-of-band.
     ///
+    /// Incoming transfers and historical sends with the same recipient ID are ignored. If
+    /// several pending outgoing out-of-band sends match, returns
+    /// [`Error::CannotProvideOutOfBandAck`] without recording an ACK, since the recipient ID
+    /// alone cannot identify the intended send. This happens e.g. when a batch still waiting for
+    /// other recipients' ACKs and a later send both go to this recipient. Fail one of the sends
+    /// with [`fail_transfers`](Wallet::fail_transfers), or wait for it to complete, then call this
+    /// again.
+    ///
     /// This is the out-of-band counterpart of the proxy ACK flow driven by [`refresh`](Wallet::refresh).
-    /// The batch is broadcast only once *every* recipient has ACKed (via this call for the
-    /// out-of-band ones and via `refresh` for the proxy ones), so a batch may freely mix out-of-band
-    /// and proxy recipients. Recipients using the JSON-RPC proxy are rejected here, keeping the
+    /// The batch is broadcast only once *every* recipient has ACKed via this call. A batch waiting
+    /// for ACKs cannot (temporarily, see [`send_begin`](Wallet::send_begin)) mix out-of-band and
+    /// proxy recipients. Recipients using the JSON-RPC proxy are rejected here, keeping the
     /// `refresh` flow authoritative for them.
     ///
     /// Returns the broadcast [`OperationResult`] (transfer moved to
@@ -1453,6 +1883,7 @@ impl Wallet {
         online: Online,
         asset_id: String,
         amount: u64,
+        burn_reason: Option<String>,
         fee_rate: u64,
         min_confirmations: u8,
     ) -> Result<OperationResult, Error> {
@@ -1460,8 +1891,15 @@ impl Wallet {
         self.check_xprv()?;
         self.check_online(online)?;
         let txn = self.database().begin_transaction()?;
-        let mut begin_op_data =
-            self.burn_begin_impl(&txn, asset_id, amount, fee_rate, min_confirmations, true)?;
+        let mut begin_op_data = self.burn_begin_impl(
+            &txn,
+            asset_id,
+            amount,
+            burn_reason,
+            fee_rate,
+            min_confirmations,
+            true,
+        )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
         let res = self.burn_end_impl(&txn, &begin_op_data.psbt)?;
         self.update_backup_info(&txn, false)?;
@@ -1474,6 +1912,9 @@ impl Wallet {
     /// `fee_rate` (in sat/vB).
     ///
     /// The amount of assets to burn is specified by the `amount` parameter and cannot be zero.
+    ///
+    /// The optional `burn_reason` is a hex-encoded 32-byte value committed in the burn transition
+    /// (e.g. a hash binding the burn to an external destination).
     ///
     /// If `dry_run` is true, the wallet does not persist the transfer in
     /// [`TransferStatus::Initiated`]. The returned [`BurnBeginResult::batch_transfer_idx`] is None
@@ -1492,6 +1933,7 @@ impl Wallet {
         online: Online,
         asset_id: String,
         amount: u64,
+        burn_reason: Option<String>,
         fee_rate: u64,
         min_confirmations: u8,
         dry_run: bool,
@@ -1499,8 +1941,15 @@ impl Wallet {
         info!(self.logger(), "Burning (begin) amount: {}...", amount);
         self.check_online(online)?;
         let txn = self.database().begin_transaction()?;
-        let begin_operation_data =
-            self.burn_begin_impl(&txn, asset_id, amount, fee_rate, min_confirmations, dry_run)?;
+        let begin_operation_data = self.burn_begin_impl(
+            &txn,
+            asset_id,
+            amount,
+            burn_reason,
+            fee_rate,
+            min_confirmations,
+            dry_run,
+        )?;
         if !dry_run {
             self.update_backup_info(&txn, false)?;
         }
@@ -1517,6 +1966,13 @@ impl Wallet {
                     .to_string(),
                 min_confirmations,
                 entropy: begin_operation_data.info_batch_transfer.entropy,
+                burn_reason: begin_operation_data
+                    .info_batch_transfer
+                    .transfers
+                    .values()
+                    .next()
+                    .and_then(|transfer| transfer.main_transition.burn_reason())
+                    .map(|burn_reason| burn_reason.to_string()),
             },
         })
     }
@@ -1525,6 +1981,10 @@ impl Wallet {
     ///
     /// The provided PSBT, prepared with the [`burn_begin`](Wallet::burn_begin) function, needs to
     /// have already been signed.
+    ///
+    /// A consignment proving the burn (with its full history) is also written to disk, at the
+    /// `consignment_path` reported by [`list_transfers`](Wallet::list_transfers) for the burn
+    /// operation, so that it can be handed to third parties that need to verify it.
     ///
     /// This doesn't require the wallet to have private keys.
     ///
@@ -1542,6 +2002,290 @@ impl Wallet {
         self.update_backup_info(&txn, false)?;
         self.persist_and_commit(txn)?;
         info!(self.logger(), "Burn (end) completed");
+        Ok(res)
+    }
+
+    /// Link an RGB contract to the contract with ID `linked_to_contract`, spending its link right.
+    ///
+    /// The contract to link to is checked as in [`link_begin`](Wallet::link_begin), unless
+    /// `skip_contract_checks` is true.
+    ///
+    /// This calls [`link_begin`](Wallet::link_begin), signs the resulting PSBT and finally
+    /// calls [`link_end`](Wallet::link_end).
+    ///
+    /// A wallet with private keys is required.
+    pub fn link(
+        &mut self,
+        online: Online,
+        asset_id: String,
+        linked_to_contract: String,
+        fee_rate: u64,
+        min_confirmations: u8,
+        skip_contract_checks: bool,
+    ) -> Result<OperationResult, Error> {
+        info!(
+            self.logger(),
+            "Linking to contract: {}...", linked_to_contract
+        );
+        self.check_xprv()?;
+        self.check_online(online)?;
+        let txn = self.database().begin_transaction()?;
+        let mut begin_op_data = self.link_begin_impl(
+            &txn,
+            asset_id,
+            linked_to_contract,
+            fee_rate,
+            min_confirmations,
+            skip_contract_checks,
+            true,
+        )?;
+        self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
+        let res = self.link_end_impl(&txn, &begin_op_data.psbt)?;
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Link completed");
+        Ok(res)
+    }
+
+    /// Prepare the PSBT to link to the contract with ID `linked_to_contract`, with the provided
+    /// `fee_rate` (in sat/vB).
+    ///
+    /// The link spends the link right, which the wallet needs to hold, and commits the contract it
+    /// links to (`linkedToContract`), which can't be the same (linking) one. As there can only be
+    /// at most one link right, a contract can be linked only once.
+    ///
+    /// The contract to link to needs to be known to the wallet, which checks it has been issued
+    /// linked from the linking one (`linkedFromContract`). Set `skip_contract_checks` to skip
+    /// these checks and link to a contract the wallet cannot check, e.g. one it doesn't know.
+    ///
+    /// If `dry_run` is true, the wallet does not persist the operation as
+    /// [`TransferStatus::Initiated`]. The returned [`LinkBeginResult::batch_transfer_idx`] is None
+    /// in that case. The PSBT and on-disk operation data under the wallet directory are still
+    /// produced. [`link_end`](Wallet::link_end) can still complete the operation and will persist
+    /// it.
+    ///
+    /// Signing of the returned PSBT needs to be carried out separately. The signed PSBT then needs
+    /// to be fed to the [`link_end`](Wallet::link_end) function for broadcasting.
+    ///
+    /// This doesn't require the wallet to have private keys.
+    ///
+    /// Returns a PSBT ready to be signed and operation details.
+    pub fn link_begin(
+        &mut self,
+        online: Online,
+        asset_id: String,
+        linked_to_contract: String,
+        fee_rate: u64,
+        min_confirmations: u8,
+        skip_contract_checks: bool,
+        dry_run: bool,
+    ) -> Result<LinkBeginResult, Error> {
+        info!(
+            self.logger(),
+            "Linking (begin) to contract: {}...", linked_to_contract
+        );
+        self.check_online(online)?;
+        let txn = self.database().begin_transaction()?;
+        let begin_operation_data = self.link_begin_impl(
+            &txn,
+            asset_id,
+            linked_to_contract,
+            fee_rate,
+            min_confirmations,
+            skip_contract_checks,
+            dry_run,
+        )?;
+        if !dry_run {
+            self.update_backup_info(&txn, false)?;
+        }
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Link (begin) completed");
+        Ok(LinkBeginResult {
+            psbt: begin_operation_data.psbt.to_string(),
+            batch_transfer_idx: begin_operation_data.batch_transfer_idx,
+            details: LinkDetails {
+                fascia_path: begin_operation_data
+                    .transfer_dir
+                    .join(FASCIA_FILE)
+                    .to_string_lossy()
+                    .to_string(),
+                min_confirmations,
+                entropy: begin_operation_data.info_batch_transfer.entropy,
+            },
+        })
+    }
+
+    /// Complete the link operation by broadcasting the provided PSBT and saving the operation to
+    /// DB.
+    ///
+    /// The provided PSBT, prepared with the [`link_begin`](Wallet::link_begin) function, needs to
+    /// have already been signed.
+    ///
+    /// A consignment proving the link (with its full history) is also written to disk, at the
+    /// `consignment_path` reported by [`list_transfers`](Wallet::list_transfers) for the link
+    /// operation, so that it can be handed to third parties that need to verify it.
+    ///
+    /// This doesn't require the wallet to have private keys.
+    ///
+    /// Returns a [`OperationResult`].
+    pub fn link_end(
+        &mut self,
+        online: Online,
+        signed_psbt: String,
+    ) -> Result<OperationResult, Error> {
+        info!(self.logger(), "Linking (end)...");
+        self.check_online(online)?;
+        let psbt = Psbt::from_str(&signed_psbt)?;
+        let txn = self.database().begin_transaction()?;
+        let res = self.link_end_impl(&txn, &psbt)?;
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Link (end) completed");
+        Ok(res)
+    }
+
+    /// Prepare the PSBT to mint RGB assets, backed by tokens locked on the asset's bridge
+    /// contract on the external chain, to the provided `recipient`, with the provided `fee_rate`
+    /// (in sat/vB).
+    ///
+    /// The `recipient` assignment needs to be an [`Assignment::Fungible`], specifying the amount
+    /// of assets to mint. The operation spends a mint right without allocating a new one, so
+    /// each mint consumes a mint right. To avoid running out of them, the last settled mint right
+    /// of the wallet cannot be spent, erroring with [`Error::LastMintRight`].
+    ///
+    /// The returned [`MintDetails::opid`] identifies the mint operation: the lock of the
+    /// corresponding tokens on the external chain contract needs to commit to it. The consignment
+    /// is posted right away, so the recipient can check the mint before the lock is made (see
+    /// [`get_received_mint`](crate::wallet::RgbWalletOpsOffline::get_received_mint)), while it
+    /// will be able to accept the transfer only once the lock exists on the external chain. As the
+    /// consignment is posted before the operation is saved, should this fail after posting it
+    /// (e.g. on a DB error), the recipient may check a mint this wallet doesn't know: no lock
+    /// should be made for a mint before it's known that this call succeeded.
+    ///
+    /// The `min_confirmations` number determines the minimum number of confirmations needed for
+    /// the transaction anchoring the transfer for it to be considered final and move (while
+    /// refreshing) to the [`TransferStatus::Settled`] status.
+    ///
+    /// The lock has to be included on the external chain before the provided `before_block`, a
+    /// block of the external chain chosen by the caller (e.g. the bridge operator), which the mint
+    /// commits to: a lock included at or after it never confirms the mint, for anyone. It needs to
+    /// leave at least a block for the lock after the latest one and to be at least
+    /// [`EvmChain::min_mint_lock_blocks`] (leaving the lock time to be made and included) and at
+    /// most [`EvmChain::max_mint_lock_blocks`] blocks after it (as recipients refuse mints
+    /// committing to a further block), erroring with [`Error::InvalidBeforeBlock`] otherwise.
+    ///
+    /// The provided `before_block` is the mint's only expiration, no timestamp is involved: the
+    /// `recipient` must have no expiration, erroring with [`Error::InvalidRecipientData`]
+    /// otherwise. Its invoice expiration only bounds how long its proxy keeps the invoice and the
+    /// consignment, so the consignment can't be posted once it has passed. The mint expires once
+    /// its lock can no longer be included before `before_block`, as of the latest finalized block
+    /// of the external chain: then the recipient fails it (at refresh) and the sender at
+    /// [`mint_end`](Wallet::mint_end) or [`fail_transfers`](RgbWalletOpsOnline::fail_transfers).
+    /// The lock should be made well before `before_block`, paying
+    /// enough fees for it to be included in time, since a lock included after it doesn't mint
+    /// anything.
+    ///
+    /// Signing of the returned PSBT needs to be carried out separately. The signed PSBT then needs
+    /// to be fed to the [`mint_end`](Wallet::mint_end) function for broadcasting.
+    ///
+    /// This doesn't require the wallet to have private keys.
+    ///
+    /// Returns a PSBT ready to be signed and operation details.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_begin(
+        &mut self,
+        online: Online,
+        asset_id: String,
+        recipient: Recipient,
+        before_block: u64,
+        fee_rate: u64,
+        min_confirmations: u8,
+        sender_transport_endpoint: String,
+    ) -> Result<MintBeginResult, Error> {
+        info!(self.logger(), "Minting (begin)...");
+        self.check_online(online)?;
+        let txn = self.database().begin_transaction()?;
+        let begin_op_data = self.mint_begin_impl(
+            &txn,
+            asset_id,
+            recipient,
+            before_block,
+            fee_rate,
+            min_confirmations,
+            sender_transport_endpoint,
+        )?;
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Minting (begin) completed");
+        Ok(MintBeginResult {
+            psbt: begin_op_data.psbt.to_string(),
+            batch_transfer_idx: begin_op_data
+                .batch_transfer_idx
+                .expect("a mint is always saved, having no dry run"),
+            details: MintDetails {
+                fascia_path: begin_op_data
+                    .transfer_dir
+                    .join(FASCIA_FILE)
+                    .to_string_lossy()
+                    .to_string(),
+                min_confirmations,
+                entropy: begin_op_data.info_batch_transfer.entropy,
+                opid: begin_op_data.opid.expect("always set for mint"),
+            },
+        })
+    }
+
+    /// Complete the mint operation by broadcasting the provided PSBT and saving the transfer to
+    /// DB.
+    ///
+    /// The provided PSBT, prepared with the [`mint_begin`](Wallet::mint_begin) function, needs
+    /// to have already been signed.
+    ///
+    /// Before broadcasting, the wallet checks via the EVM RPC endpoint configured for the chain of
+    /// the asset's bridge contract (erroring with [`Error::NoEvmRpcUrl`] if there's none) that a
+    /// lock of the minted amount committing to the mint operation (see
+    /// [`MintDetails::opid`]) is already recorded by the bridge contract as of a finalized block,
+    /// included before the block the mint commits to (see [`mint_begin`](Wallet::mint_begin)),
+    /// erroring with [`Error::MintLockNotFound`] otherwise, or with [`Error::MintLockExpired`]
+    /// if it never will be. This enforces the safe operation order: begin,
+    /// lock on the external chain, wait for the lock to be final, then end.
+    ///
+    /// A mint whose lock has expired (see [`mint_begin`](Wallet::mint_begin)) is failed, releasing
+    /// its inputs, before erroring with [`Error::MintLockExpired`]. A mint whose lock is not
+    /// confirmed yet is left as is, so this can be called again later, failing it once its lock
+    /// has expired.
+    ///
+    /// A mint that has already failed or been ended errors with [`Error::CannotEndTransfer`].
+    ///
+    /// Once the lock is confirmed, the known circulating supply of the asset (see
+    /// [`AssetBFA::known_circulating_supply`]) is updated to the one accounted by the bridge
+    /// contract, if it can be read.
+    ///
+    /// This doesn't require the wallet to have private keys.
+    ///
+    /// Returns a [`OperationResult`].
+    pub fn mint_end(
+        &mut self,
+        online: Online,
+        signed_psbt: String,
+    ) -> Result<OperationResult, Error> {
+        info!(self.logger(), "Minting (end)...");
+        self.check_online(online)?;
+        let psbt = Psbt::from_str(&signed_psbt)?;
+        let txn = self.database().begin_transaction()?;
+        let res = match self.mint_end_impl(&txn, &psbt) {
+            Ok(res) => res,
+            // the mint has been failed, which needs to be committed
+            Err(e @ Error::MintLockExpired { .. }) => {
+                self.update_backup_info(&txn, false)?;
+                self.persist_and_commit(txn)?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Minting (end) completed");
         Ok(res)
     }
 }
