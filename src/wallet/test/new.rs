@@ -1,6 +1,6 @@
 use super::*;
 
-use std::os::unix::fs::PermissionsExt;
+use crate::wallet::multisig::{Cosigner, MultisigKeys, MultisigWallet};
 
 fn check_wallet(
     party: &impl OfflineSigParty<W = Wallet>,
@@ -81,6 +81,9 @@ fn success() {
                 database_type: DatabaseType::Sqlite,
                 max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
                 supported_schemas: AssetSchema::VALUES.to_vec(),
+                allow_reckless_schemas: false,
+                address_reuse_vanilla: false,
+                address_reuse_colored_auto: false,
             },
             SinglesigKeys::from_keys(&keys, vanilla_keychain),
         )
@@ -151,6 +154,9 @@ fn mainnet_success_electrum() {
                 max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
                 // IFA not supported on mainnet
                 supported_schemas: vec![AssetSchema::Cfa, AssetSchema::Nia, AssetSchema::Uda],
+                allow_reckless_schemas: false,
+                address_reuse_vanilla: false,
+                address_reuse_colored_auto: false,
             },
             SinglesigKeys::from_keys(&keys, None),
         )
@@ -182,6 +188,9 @@ fn mainnet_success_esplora() {
                 max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
                 // IFA not supported on mainnet
                 supported_schemas: vec![AssetSchema::Cfa, AssetSchema::Nia, AssetSchema::Uda],
+                allow_reckless_schemas: false,
+                address_reuse_vanilla: false,
+                address_reuse_colored_auto: false,
             },
             SinglesigKeys::from_keys(&keys, None),
         )
@@ -267,10 +276,6 @@ fn fail() {
     // set the permissions to read and execute only (no write permissions)
     let permissions = fs::Permissions::from_mode(0o555);
     fs::set_permissions(non_writable_path, permissions).unwrap();
-    // try to load runtime, expecting it to receive a permission denied error
-    let result = load_rgb_runtime(PathBuf::from_str(non_writable_path).unwrap());
-    let err = result.err().unwrap();
-    assert!(matches!(err, Error::IO { details: m } if m.starts_with("Permission denied")));
     // try to setup logger, expecting it to receive a permission denied error
     let result = std::panic::catch_unwind(|| setup_logger(non_writable_path, Some("log")));
     assert!(result.is_ok());
@@ -306,6 +311,9 @@ fn re_instantiate_wallet() {
         vec![Recipient {
             assignment: Assignment::Fungible(amount),
             recipient_id: receive_data.recipient_id.clone(),
+            public_key: Some(receive_data.public_key.clone()),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
             witness_data: None,
             transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
         }],
@@ -348,15 +356,19 @@ fn watch_only_success() {
 
     let bitcoin_network = BitcoinNetwork::Regtest;
     let keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
+    let data_dir = get_test_data_dir_string();
 
     // watch-only wallet
     let mut wallet_watch = Wallet::new(
         WalletData {
-            data_dir: get_test_data_dir_string(),
+            data_dir: data_dir.clone(),
             bitcoin_network,
             database_type: DatabaseType::Sqlite,
             max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
             supported_schemas: AssetSchema::VALUES.to_vec(),
+            allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         },
         SinglesigKeys::from_keys_no_mnemonic(&keys, None),
     )
@@ -366,23 +378,7 @@ fn watch_only_success() {
         .unwrap();
     let mut party_watch = party!(wallet_watch, online_watch);
 
-    // signer wallet
-    let mut wallet_sign = Wallet::new(
-        WalletData {
-            data_dir: get_test_data_dir_string(),
-            bitcoin_network,
-            database_type: DatabaseType::Sqlite,
-            max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
-            supported_schemas: AssetSchema::VALUES.to_vec(),
-        },
-        SinglesigKeys::from_keys(&keys, None),
-    )
-    .unwrap();
-
-    // check generated addresses are the same
     let address_watch = party_watch.get_address();
-    let address_signer = wallet_sign.get_address().unwrap();
-    assert_eq!(address_watch, address_signer);
 
     // fund wallet
     fund_wallet(address_watch);
@@ -394,7 +390,37 @@ fn watch_only_success() {
     let unsigned_psbt = party_watch
         .create_utxos_begin_result(false, None, None, FEE_RATE)
         .unwrap();
+    // Compare the same derivation index across sequential watch-only and signing opens.
+    let next_index = party_watch
+        .wallet
+        .bdk_wallet()
+        .spk_index()
+        .last_revealed_index(KeychainKind::Internal)
+        .map_or(0, |index| index + 1);
+    let address_watch = party_watch
+        .wallet
+        .bdk_wallet()
+        .peek_address(KeychainKind::Internal, next_index)
+        .address
+        .to_string();
+    drop(party_watch);
+
+    // signer wallet
+    let mut wallet_sign = Wallet::load(
+        &data_dir,
+        &keys.master_fingerprint,
+        Some(keys.mnemonic.clone()),
+    )
+    .unwrap();
+    assert_eq!(wallet_sign.get_address().unwrap(), address_watch);
     let signed_psbt = wallet_sign.sign_psbt(unsigned_psbt, None).unwrap();
+    drop(wallet_sign);
+
+    let mut wallet_watch = Wallet::load(&data_dir, &keys.master_fingerprint, None).unwrap();
+    let online_watch = wallet_watch
+        .go_online(test_go_online_options(None))
+        .unwrap();
+    let mut party_watch = party!(wallet_watch, online_watch);
     party_watch
         .wallet
         .create_utxos_end(online_watch, signed_psbt)
@@ -421,6 +447,9 @@ fn watch_only_fail() {
             database_type: DatabaseType::Sqlite,
             max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
             supported_schemas: AssetSchema::VALUES.to_vec(),
+            allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         },
         SinglesigKeys::from_keys_no_mnemonic(&keys_bad, None),
     );
@@ -495,6 +524,9 @@ fn supported_schemas() {
             database_type: DatabaseType::Sqlite,
             max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
             supported_schemas: vec![AssetSchema::Nia],
+            allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         },
         SinglesigKeys::from_keys(&keys, None),
     )
@@ -508,12 +540,10 @@ fn supported_schemas() {
     let asset_nia = party_nia.issue_asset_nia(Some(&[AMOUNT]));
 
     // issue a different schema asset, should fail
-    let result = party_nia.issue_asset_cfa_result(Some(&[AMOUNT]), None);
-    assert_matches!(result, Err(Error::UnsupportedSchema { asset_schema: _ }));
-    let result = party_nia.issue_asset_ifa_result(Some(&[AMOUNT]), None, None);
-    assert_matches!(result, Err(Error::UnsupportedSchema { asset_schema: _ }));
-    let result = party_nia.issue_asset_uda_result(None, None, vec![]);
-    assert_matches!(result, Err(Error::UnsupportedSchema { asset_schema: _ }));
+    for schema in AssetSchema::iter().filter(|s| *s != AssetSchema::Nia) {
+        let result = party_nia.issue_asset_of_schema_result(schema);
+        assert_matches!(result, Err(Error::UnsupportedSchema { asset_schema }) if asset_schema == schema);
+    }
 
     // recipient wallet (UDA schema supported)
     let keys_rcv = generate_keys(bitcoin_network, WitnessVersion::Taproot);
@@ -524,6 +554,9 @@ fn supported_schemas() {
             database_type: DatabaseType::Sqlite,
             max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
             supported_schemas: vec![AssetSchema::Uda],
+            allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         },
         SinglesigKeys::from_keys(&keys_rcv, None),
     )
@@ -542,6 +575,9 @@ fn supported_schemas() {
         vec![Recipient {
             assignment: Assignment::Fungible(66),
             recipient_id: receive_data.recipient_id.clone(),
+            public_key: Some(receive_data.public_key.clone()),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
             witness_data: None,
             transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
         }],
@@ -560,6 +596,7 @@ fn supported_schemas() {
     let rcv_transfer = rcv_party_uda.get_test_transfer_recipient(&receive_data.recipient_id);
     let (rcv_transfer_data, _) = rcv_party_uda.get_test_transfer_data(&rcv_transfer);
     assert_eq!(rcv_transfer_data.status, TransferStatus::Failed);
+    drop(party_nia);
 
     // wallet (CFA schema supported)
     let mut wallet_cfa = Wallet::new(
@@ -569,6 +606,9 @@ fn supported_schemas() {
             database_type: DatabaseType::Sqlite,
             max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
             supported_schemas: vec![AssetSchema::Cfa],
+            allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         },
         SinglesigKeys::from_keys(&keys, None),
     )
@@ -583,12 +623,52 @@ fn supported_schemas() {
         vec![Recipient {
             assignment: Assignment::Fungible(66),
             recipient_id: receive_data.recipient_id.clone(),
+            public_key: Some(receive_data.public_key.clone()),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
             witness_data: None,
             transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
         }],
     )]);
     let result = party_cfa.send_result(&recipient_map);
     assert_matches!(result, Err(Error::UnsupportedSchema { asset_schema: _ }));
+    drop(party_cfa);
+
+    // wallet (BFA schema supported)
+    let mut wallet_bfa = Wallet::new(
+        WalletData {
+            data_dir: get_test_data_dir_string(),
+            bitcoin_network,
+            database_type: DatabaseType::Sqlite,
+            max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
+            supported_schemas: vec![AssetSchema::Bfa],
+            allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
+        },
+        SinglesigKeys::from_keys(&keys, None),
+    )
+    .unwrap();
+    let online_bfa = wallet_bfa.go_online(test_go_online_options(None)).unwrap();
+    let mut party_bfa = party!(wallet_bfa, online_bfa);
+
+    // send asset unsupported by the sender
+    let receive_data = rcv_party_uda.blind_receive();
+    let recipient_map = HashMap::from([(
+        asset_nia.asset_id.clone(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(66),
+            recipient_id: receive_data.recipient_id.clone(),
+            witness_data: None,
+            transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
+            public_key: Some(receive_data.public_key.clone()),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
+        }],
+    )]);
+    let result = party_bfa.send_result(&recipient_map);
+    assert_matches!(result, Err(Error::UnsupportedSchema { asset_schema: _ }));
+    drop(party_bfa);
 
     // wallet (no schema supported)
     let result = Wallet::new(
@@ -598,6 +678,9 @@ fn supported_schemas() {
             database_type: DatabaseType::Sqlite,
             max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
             supported_schemas: vec![],
+            allow_reckless_schemas: false,
+            address_reuse_vanilla: false,
+            address_reuse_colored_auto: false,
         },
         SinglesigKeys::from_keys(&keys, None),
     );
@@ -606,24 +689,91 @@ fn supported_schemas() {
         assert_matches!(e, Error::NoSupportedSchemas);
     }
 
-    // wallet (mainnet, IFA schema supported)
+    // wallet (mainnet), for each schema
     let bitcoin_network = BitcoinNetwork::Mainnet;
-    let keys_mainnet = generate_keys(bitcoin_network, WitnessVersion::Taproot);
-    let result = Wallet::new(
-        WalletData {
-            data_dir: get_test_data_dir_string(),
-            bitcoin_network,
-            database_type: DatabaseType::Sqlite,
-            max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
-            supported_schemas: vec![AssetSchema::Nia, AssetSchema::Ifa],
-        },
-        SinglesigKeys::from_keys(&keys_mainnet, None),
-    );
-    // IFA on mainnet not allowed
-    assert!(result.is_err());
-    if let Err(e) = result {
-        assert_matches!(e, Error::CannotUseIfaOnMainnet);
+    for schema in AssetSchema::iter() {
+        let allowed = match schema {
+            AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Cfa => true,
+            AssetSchema::Ifa | AssetSchema::Bfa => false,
+        };
+        let keys_mainnet = generate_keys(bitcoin_network, WitnessVersion::Taproot);
+        let result = Wallet::new(
+            WalletData {
+                data_dir: get_test_data_dir_string(),
+                bitcoin_network,
+                database_type: DatabaseType::Sqlite,
+                max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
+                supported_schemas: vec![AssetSchema::Nia, schema],
+                allow_reckless_schemas: false,
+                address_reuse_vanilla: false,
+                address_reuse_colored_auto: false,
+            },
+            SinglesigKeys::from_keys(&keys_mainnet, None),
+        );
+        if allowed {
+            assert!(result.is_ok());
+        } else {
+            let err = result.err();
+            assert_matches!(err, Some(Error::CannotUseSchemaOnMainnet { asset_schema }) if asset_schema == schema);
+        }
     }
+}
+
+// A mainnet wallet normally cannot support the schemas that aren't allowed on mainnet, but it can
+// be created anyway by opting into reckless schemas. The opt-in is part of the wallet settings, so
+// it's recorded in the manifest and keeps applying when the wallet is loaded back.
+#[test]
+#[parallel]
+fn allow_reckless_schemas_success() {
+    let data_dir = PrivateDataDir::new();
+    let data_dir_str = data_dir.string();
+
+    let reckless_schemas: Vec<_> = AssetSchema::iter()
+        .filter(|s| !s.allowed_on_mainnet())
+        .collect();
+    assert!(!reckless_schemas.is_empty());
+
+    let bitcoin_network = BitcoinNetwork::Mainnet;
+    let keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
+    let mut wallet_data = WalletData {
+        data_dir: data_dir_str.clone(),
+        bitcoin_network,
+        database_type: DatabaseType::Sqlite,
+        max_allocations_per_utxo: MAX_ALLOCATIONS_PER_UTXO,
+        supported_schemas: reckless_schemas.clone(),
+        allow_reckless_schemas: false,
+        address_reuse_vanilla: false,
+        address_reuse_colored_auto: false,
+    };
+
+    // without the opt-in the schemas are refused
+    let err = Wallet::new(wallet_data.clone(), SinglesigKeys::from_keys(&keys, None)).err();
+    assert_matches!(err, Some(Error::CannotUseSchemaOnMainnet { .. }));
+
+    // with the opt-in the wallet is created and supports them
+    wallet_data.allow_reckless_schemas = true;
+    let wallet = Wallet::new(wallet_data.clone(), SinglesigKeys::from_keys(&keys, None)).unwrap();
+    let created_data = wallet.get_wallet_data();
+    assert!(created_data.allow_reckless_schemas);
+    assert_eq!(created_data.supported_schemas, reckless_schemas);
+    drop(wallet);
+
+    // the opt-in survives a load, which would otherwise hit the check again
+    let loaded = Wallet::load(
+        &data_dir_str,
+        &keys.master_fingerprint,
+        Some(keys.mnemonic.clone()),
+    )
+    .unwrap();
+    let loaded_data = loaded.get_wallet_data();
+    assert!(loaded_data.allow_reckless_schemas);
+    assert_eq!(loaded_data.supported_schemas, reckless_schemas);
+    drop(loaded);
+
+    // dropping the opt-in brings the check back, also for an existing wallet
+    wallet_data.allow_reckless_schemas = false;
+    let err = Wallet::new(wallet_data, SinglesigKeys::from_keys(&keys, None)).err();
+    assert_matches!(err, Some(Error::CannotUseSchemaOnMainnet { .. }));
 }
 
 // Wallets created before the BDK changeset moved into the rgb-lib DB keep their data in a
@@ -654,17 +804,14 @@ fn legacy_bdk_store_is_imported() {
     drop(store);
 
     let database = setup_db(dir.path()).unwrap();
-    let txn = database.begin_transaction().unwrap();
     let bdk_wallet = setup_bdk(
-        &txn,
+        &database,
         dir.path(),
         descriptors.colored.clone(),
         descriptors.vanilla.clone(),
-        false,
         BitcoinNetwork::Regtest,
     )
     .unwrap();
-    txn.commit().unwrap();
 
     // the revealed indices survived the upgrade
     assert_eq!(
@@ -683,4 +830,162 @@ fn legacy_bdk_store_is_imported() {
 
     // the legacy store is gone, so an older rgb-lib cannot pick up the stale copy
     assert!(!dir.sub_path(BDK_DB_NAME).exists());
+}
+
+#[test]
+#[parallel]
+fn constructor_failure_releases_ownership() {
+    let data_dir = PrivateDataDir::new();
+    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+    let wallet_keys = SinglesigKeys::from_keys(&keys, None);
+    let mut wallet_data = data_dir.wallet_data();
+    wallet_data.supported_schemas.clear();
+    let err = Wallet::new(wallet_data, wallet_keys.clone()).err().unwrap();
+    assert_matches!(err, Error::NoSupportedSchemas);
+    let wallet = Wallet::new(data_dir.wallet_data(), wallet_keys).unwrap();
+    let manifest_path = wallet.get_wallet_dir().join(WALLET_MANIFEST_FILE);
+    drop(wallet);
+
+    let manifest = fs::read(&manifest_path).unwrap();
+    fs::write(&manifest_path, b"invalid manifest").unwrap();
+    assert!(Wallet::load(&data_dir.string(), &keys.master_fingerprint, None).is_err());
+    fs::write(&manifest_path, manifest).unwrap();
+    let _wallet = Wallet::load(&data_dir.string(), &keys.master_fingerprint, None).unwrap();
+}
+
+#[test]
+#[parallel]
+fn simultaneous_creation_has_one_owner() {
+    let data_dir = PrivateDataDir::new();
+    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let open = || {
+            let result = Wallet::new(
+                data_dir.wallet_data(),
+                SinglesigKeys::from_keys(&keys, None),
+            );
+            // Hold the winner until both opens finish.
+            barrier.wait();
+            result
+        };
+        let first = scope.spawn(open);
+        let second = scope.spawn(open);
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        let error = results.into_iter().find_map(Result::err).unwrap();
+        assert_matches!(error, Error::WalletAlreadyOpen { .. });
+    });
+    let _wallet = Wallet::new(
+        data_dir.wallet_data(),
+        SinglesigKeys::from_keys(&keys, None),
+    )
+    .unwrap();
+}
+
+#[test]
+#[parallel]
+fn existing_lockfile_is_preserved_and_io_errors_propagate() {
+    let data_dir = PrivateDataDir::new();
+    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+    let wallet_dir = data_dir.sub_path(&keys.master_fingerprint);
+    fs::create_dir(&wallet_dir).unwrap();
+    let lock_path = wallet_dir.join(WALLET_LOCK_FILE);
+    fs::write(&lock_path, b"existing lockfile").unwrap();
+    let wallet = Wallet::new(
+        data_dir.wallet_data(),
+        SinglesigKeys::from_keys(&keys, None),
+    )
+    .unwrap();
+    drop(wallet);
+    assert_eq!(fs::read(&lock_path).unwrap(), b"existing lockfile");
+
+    fs::remove_file(&lock_path).unwrap();
+    fs::create_dir(&lock_path).unwrap();
+    let err = Wallet::load(&data_dir.string(), &keys.master_fingerprint, None)
+        .err()
+        .unwrap();
+    assert_matches!(err, Error::IO { .. });
+}
+
+#[test]
+#[parallel]
+fn multisig_ownership() {
+    let data_dir = PrivateDataDir::new();
+    let cosigners = (0..2)
+        .map(|_| {
+            Cosigner::from_keys(
+                &generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot),
+                None,
+            )
+        })
+        .collect();
+    let keys = MultisigKeys::new(cosigners, 2, 2);
+    let wallet = MultisigWallet::new(data_dir.wallet_data(), keys.clone()).unwrap();
+    let err = MultisigWallet::new(data_dir.wallet_data(), keys.clone())
+        .err()
+        .unwrap();
+    assert_matches!(err, Error::WalletAlreadyOpen { .. });
+    drop(wallet);
+    let _wallet = MultisigWallet::new(data_dir.wallet_data(), keys).unwrap();
+}
+
+#[test]
+#[parallel]
+fn multisig_zero_allocations_leaves_no_files() {
+    let data_dir = PrivateDataDir::new();
+    let cosigners = (0..2)
+        .map(|_| {
+            Cosigner::from_keys(
+                &generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot),
+                None,
+            )
+        })
+        .collect();
+    let keys = MultisigKeys::new(cosigners, 2, 2);
+    let mut invalid_data = data_dir.wallet_data();
+    invalid_data.max_allocations_per_utxo = 0;
+    let error = MultisigWallet::new(invalid_data.clone(), keys.clone())
+        .err()
+        .unwrap();
+    assert_matches!(error, Error::NoMaxAllocationsPerUtxo);
+    assert_eq!(fs::read_dir(data_dir.path()).unwrap().count(), 0);
+
+    let _wallet = MultisigWallet::new(data_dir.wallet_data(), keys.clone()).unwrap();
+    let error = MultisigWallet::new(invalid_data, keys).err().unwrap();
+    assert_matches!(error, Error::NoMaxAllocationsPerUtxo);
+}
+
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn wallet_creation_syncs_only_direct_parents() {
+    // syncing ancestors would fail where an app can traverse them but cannot read them
+    let data_dir = PrivateDataDir::new();
+    let locked = data_dir.sub_path("locked");
+    let app = locked.join("app");
+    fs::create_dir_all(&app).unwrap();
+    let mut wallet_data = data_dir.wallet_data();
+    wallet_data.data_dir = app.to_string_lossy().into_owned();
+    let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+    let permissions = fs::metadata(&locked).unwrap().permissions();
+    let _guard = RestorePermissions(&locked, permissions);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o311)).unwrap();
+    // skip when privileges bypass the permission restriction this test relies on
+    if fs::File::open(&locked).is_ok() {
+        return;
+    }
+    let wallet = Wallet::new(wallet_data.clone(), SinglesigKeys::from_keys(&keys, None)).unwrap();
+    let multisig = MultisigWallet::new(
+        wallet_data,
+        MultisigKeys::new(vec![Cosigner::from_keys(&keys, None)], 1, 1),
+    )
+    .unwrap();
+    assert!(wallet.wallet_dir().join(WALLET_MANIFEST_FILE).is_file());
+    for wallet_dir in [wallet.wallet_dir(), multisig.wallet_dir()] {
+        assert!(wallet_dir.join(ASSETS_DIR).is_dir());
+        assert!(wallet_dir.join(MEDIA_DIR).is_dir());
+        assert!(wallet_dir.join(TRANSFERS_DIR).is_dir());
+    }
+    assert!(multisig.wallet_dir().join(HUB_OPS_DIR).is_dir());
 }

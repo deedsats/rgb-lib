@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(feature = "electrum")]
 #[test]
 #[parallel]
 fn success() {
@@ -16,6 +15,9 @@ fn success() {
         vec![Recipient {
             assignment: Assignment::Fungible(amount),
             recipient_id: receive_data.recipient_id.clone(),
+            public_key: Some(receive_data.public_key.clone()),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
             witness_data: None,
             transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
         }],
@@ -35,7 +37,7 @@ fn success() {
 
     let secp = Secp256k1::new();
     let bundle = consignment.bundled_witnesses().last().unwrap();
-    let tx = bundle.pub_witness.tx().unwrap();
+    let tx = &bundle.tx;
     for sig in &signatures {
         let mut preimage = Vec::new();
         preimage.extend_from_slice(sig.outpoint.txid.as_bytes());
@@ -69,19 +71,21 @@ fn success() {
     // output; its outpoint must be signed as well
     let transfers = party
         .wallet
-        .list_transfers(AssetFilter::Id(asset.asset_id.clone()), None)
+        .list_transfers(AssetFilter::Id(asset.asset_id.clone()), TransferScope::All)
         .unwrap();
-    let change_utxo = transfers
+    let change_utxos = transfers
         .iter()
         .find(|t| t.txid.as_deref() == Some(&txid))
         .unwrap()
-        .change_utxo
-        .clone()
-        .unwrap();
-    assert!(
-        signatures.iter().any(|sig| sig.outpoint == change_utxo),
-        "missing signature for change outpoint {change_utxo:?}"
-    );
+        .change_utxos
+        .clone();
+    assert!(!change_utxos.is_empty());
+    for change_utxo in &change_utxos {
+        assert!(
+            signatures.iter().any(|sig| sig.outpoint == *change_utxo),
+            "missing signature for change outpoint {change_utxo:?}"
+        );
+    }
 
     // settle the first transfer so change becomes spendable
     rcv_party.wait_for_refresh(None);
@@ -97,6 +101,9 @@ fn success() {
         vec![Recipient {
             assignment: Assignment::Fungible(amount),
             recipient_id: receive_data.recipient_id.clone(),
+            public_key: Some(receive_data.public_key.clone()),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
             witness_data: Some(WitnessData {
                 amount_sat: 500,
                 blinding: None,
@@ -125,22 +132,23 @@ fn success() {
     assert_eq!(outpoints.len(), signatures.len());
     let transfers = party
         .wallet
-        .list_transfers(AssetFilter::Id(asset.asset_id.clone()), None)
+        .list_transfers(AssetFilter::Id(asset.asset_id.clone()), TransferScope::All)
         .unwrap();
-    let change_utxo = transfers
+    let change_utxos = transfers
         .iter()
         .find(|t| t.txid.as_deref() == Some(&txid))
         .unwrap()
-        .change_utxo
-        .clone()
-        .unwrap();
-    assert!(
-        signatures.iter().any(|sig| sig.outpoint == change_utxo),
-        "missing signature for change outpoint {change_utxo:?}"
-    );
+        .change_utxos
+        .clone();
+    assert!(!change_utxos.is_empty());
+    for change_utxo in &change_utxos {
+        assert!(
+            signatures.iter().any(|sig| sig.outpoint == *change_utxo),
+            "missing signature for change outpoint {change_utxo:?}"
+        );
+    }
 }
 
-#[cfg(feature = "electrum")]
 #[test]
 #[parallel]
 fn fail() {
@@ -156,6 +164,9 @@ fn fail() {
         vec![Recipient {
             assignment: Assignment::Fungible(amount),
             recipient_id: receive_data.recipient_id.clone(),
+            public_key: Some(receive_data.public_key.clone()),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
             witness_data: None,
             transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
         }],
@@ -170,9 +181,10 @@ fn fail() {
     let result = wo_wallet.prove_asset_ownership(&consignment, b"test");
     assert!(matches!(result, Err(Error::WatchOnly)));
 
-    let runtime = party.wallet.rgb_runtime().unwrap();
+    let txn = party.wallet.database().begin_transaction().unwrap();
+    let stock = party.wallet.rgb_stock(&txn).unwrap();
     let contract_id = ContractId::from_str(&asset.asset_id).unwrap();
-    let empty_consignment = runtime.transfer(contract_id, [], [], None).unwrap();
+    let (empty_consignment, _) = stock.transfer(contract_id, [], [], None, None).unwrap();
     let result = party
         .wallet
         .prove_asset_ownership(&empty_consignment, b"test");
