@@ -286,6 +286,15 @@ impl Indexer {
     }
 
     pub(crate) fn broadcast(&self, tx: &BdkTransaction) -> Result<(), IndexerError> {
+        #[cfg(all(test, feature = "esplora"))]
+        if super::test::MOCK_CONFIRMATIONS.with_borrow_mut(|chain| {
+            chain
+                .as_mut()
+                .map(|chain| chain.insert(tx.compute_txid().to_string(), 0))
+                .is_some()
+        }) {
+            return Ok(());
+        }
         match self {
             #[cfg(feature = "bitcoind")]
             Indexer::Bitcoind(client) => {
@@ -421,6 +430,12 @@ impl Indexer {
     }
 
     pub(crate) fn get_tx_confirmations(&self, txid: &str) -> Result<Option<u64>, Error> {
+        #[cfg(all(test, feature = "esplora"))]
+        if let Some(result) = super::test::MOCK_CONFIRMATIONS
+            .with_borrow(|chain| chain.as_ref().map(|chain| chain.get(txid).copied()))
+        {
+            return Ok(result);
+        }
         #[cfg(test)]
         if let Some((_, height)) = mock_chain_tx(txid) {
             let tip = self.get_latest_block_height()?;

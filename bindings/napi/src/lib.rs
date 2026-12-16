@@ -2460,6 +2460,7 @@ pub struct Transfer {
     pub assignments: Vec<JsonValue>,
     pub kind: TransferKind,
     pub txid: Option<String>,
+    pub cancel_txid: Option<String>,
     pub recipient_id: Option<String>,
     pub receive_utxo: Option<Outpoint>,
     pub change_utxos: Vec<Outpoint>,
@@ -2489,6 +2490,7 @@ impl TryFrom<RgbLibTransfer> for Transfer {
                 .collect::<Result<Vec<_>>>()?,
             kind: t.kind.into(),
             txid: t.txid,
+            cancel_txid: t.cancel_txid,
             recipient_id: t.recipient_id,
             receive_utxo: t.receive_utxo.map(Into::into),
             change_utxos: t.change_utxos.into_iter().map(Into::into).collect(),
@@ -4427,6 +4429,74 @@ impl Wallet {
                 )
                 .map_err(map_rgb_lib_err)
                 .map(refresh_result_to_js)
+        })
+    }
+
+    /// See docs at https://docs.rs/rgb-lib and select the correct version.
+    ///
+    /// N-API specific details
+    /// - `batch_transfer_idx` BigInt corresponds to an i32
+    /// - `fee_rate` BigInt corresponds to a u64
+    #[napi]
+    pub fn cancel_transfer(
+        &self,
+        env: &Env,
+        online: Online,
+        batch_transfer_idx: BigInt,
+        fee_rate: BigInt,
+        skip_sync: bool,
+    ) -> napi::Result<AsyncBlock<Outcome<Option<String>>>> {
+        run_wallet(env, &self.inner, move |wallet| {
+            wallet
+                .cancel_transfer(
+                    online.try_into()?,
+                    bigint_to_i32(batch_transfer_idx)?,
+                    bigint_to_u64(fee_rate)?,
+                    skip_sync,
+                )
+                .map_err(map_rgb_lib_err)
+        })
+    }
+
+    /// See docs at https://docs.rs/rgb-lib and select the correct version.
+    ///
+    /// N-API specific details
+    /// - `batch_transfer_idx` BigInt corresponds to an i32
+    /// - `fee_rate` BigInt corresponds to a u64
+    #[napi]
+    pub fn cancel_transfer_begin(
+        &self,
+        env: &Env,
+        online: Online,
+        batch_transfer_idx: BigInt,
+        fee_rate: BigInt,
+        skip_sync: bool,
+    ) -> napi::Result<AsyncBlock<Outcome<Option<String>>>> {
+        run_wallet(env, &self.inner, move |wallet| {
+            wallet
+                .cancel_transfer_begin(
+                    online.try_into()?,
+                    bigint_to_i32(batch_transfer_idx)?,
+                    bigint_to_u64(fee_rate)?,
+                    skip_sync,
+                )
+                .map_err(map_rgb_lib_err)
+        })
+    }
+
+    /// See docs at https://docs.rs/rgb-lib and select the correct version.
+    #[napi]
+    pub fn cancel_transfer_end(
+        &self,
+        env: &Env,
+        online: Online,
+        signed_psbt: String,
+        skip_sync: bool,
+    ) -> napi::Result<AsyncBlock<Outcome<String>>> {
+        run_wallet(env, &self.inner, move |wallet| {
+            wallet
+                .cancel_transfer_end(online.try_into()?, signed_psbt, skip_sync)
+                .map_err(map_rgb_lib_err)
         })
     }
 

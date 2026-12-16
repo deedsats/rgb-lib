@@ -171,6 +171,38 @@ pub extern "C" fn rgblib_check_indexer_url(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rgblib_cancel_transfer(
+    wallet: &COpaqueStruct,
+    online: *const c_char,
+    batch_transfer_idx: *const c_char,
+    fee_rate: *const c_char,
+    skip_sync: bool,
+) -> CResultString {
+    cancel_transfer(wallet, online, batch_transfer_idx, fee_rate, skip_sync).into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgblib_cancel_transfer_begin(
+    wallet: &COpaqueStruct,
+    online: *const c_char,
+    batch_transfer_idx: *const c_char,
+    fee_rate: *const c_char,
+    skip_sync: bool,
+) -> CResultString {
+    cancel_transfer_begin(wallet, online, batch_transfer_idx, fee_rate, skip_sync).into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rgblib_cancel_transfer_end(
+    wallet: &COpaqueStruct,
+    online: *const c_char,
+    signed_psbt: *const c_char,
+    skip_sync: bool,
+) -> CResultString {
+    cancel_transfer_end(wallet, online, signed_psbt, skip_sync).into()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rgblib_create_utxos(
     wallet: &COpaqueStruct,
     online: *const c_char,

@@ -50,6 +50,10 @@ pub enum Error {
     #[error("Pending vanilla TX cannot be aborted")]
     CannotAbortPendingVanillaTx,
 
+    /// The batch is ineligible for cancellation, already on chain or already being cancelled
+    #[error("Batch transfer cannot be cancelled")]
+    CannotCancelBatchTransfer,
+
     /// A wallet cannot go online twice with different data
     #[error("Cannot change online object")]
     CannotChangeOnline,

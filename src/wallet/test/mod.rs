@@ -275,6 +275,8 @@ thread_local! {
     pub(crate) static MOCK_INPUT_UNSPENTS: RefCell<Vec<LocalUnspent>> = const { RefCell::new(vec![]) };
     pub(crate) static MOCK_SKIP_BUILD_DAG: RefCell<Option<()>> = const { RefCell::new(None) };
     pub(crate) static MOCK_SPV_ONLY: RefCell<bool> = const { RefCell::new(false) };
+    #[cfg(feature = "esplora")]
+    pub(crate) static MOCK_CONFIRMATIONS: RefCell<Option<HashMap<String, u64>>> = const { RefCell::new(None) };
     pub(crate) static MOCK_CHAIN_TXS: RefCell<HashMap<String, (BdkTransaction, u32)>> = RefCell::new(HashMap::new());
     pub(crate) static MOCK_LOCAL_VERSION: RefCell<Option<String>> = const { RefCell::new(None) };
     pub(crate) static MOCK_SEND_END_CRASH: RefCell<Option<()>> = const { RefCell::new(None) };
@@ -720,6 +722,8 @@ mod backup;
 mod blind_receive;
 #[cfg(feature = "electrum")]
 mod burn;
+#[cfg(feature = "esplora")]
+mod cancel_transfer;
 #[cfg(feature = "_online")]
 mod check_indexer_url;
 #[cfg(feature = "electrum")]

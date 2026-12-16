@@ -1344,6 +1344,8 @@ pub struct Transfer {
     pub kind: TransferKind,
     /// ID of the Bitcoin transaction anchoring the transfer
     pub txid: Option<String>,
+    /// Transaction ID of the cancellation prepared for this batch, if any
+    pub cancel_txid: Option<String>,
     /// Recipient ID (blinded UTXO or Bitcoin script) of an incoming transfer
     pub recipient_id: Option<String>,
     /// UTXO of an incoming transfer
@@ -1375,6 +1377,7 @@ impl DbTransfer {
     pub(crate) fn to_transfer(
         &self,
         td: TransferData,
+        cancel_txid: Option<String>,
         transport_endpoints: Vec<TransferTransportEndpoint>,
         sender_transport_endpoint: Option<String>,
     ) -> Transfer {
@@ -1389,6 +1392,7 @@ impl DbTransfer {
             assignments: td.assignments,
             kind: td.kind,
             txid: td.txid,
+            cancel_txid,
             recipient_id: self.recipient_id.clone(),
             receive_utxo: td.receive_utxo,
             change_utxos: td.change_utxos,
@@ -1939,6 +1943,22 @@ pub struct RefreshedTransfer {
     pub failure: Option<Error>,
 }
 
+#[cfg(feature = "_online")]
+impl From<Result<Option<DbBatchTransfer>, Error>> for RefreshedTransfer {
+    fn from(result: Result<Option<DbBatchTransfer>, Error>) -> Self {
+        match result {
+            Ok(updated) => Self {
+                updated_status: updated.map(|b| b.status),
+                failure: None,
+            },
+            Err(e) => Self {
+                updated_status: None,
+                failure: Some(e),
+            },
+        }
+    }
+}
+
 /// The result of a refresh operation
 #[cfg(feature = "_online")]
 pub type RefreshResult = HashMap<i32, RefreshedTransfer>;
@@ -2301,8 +2321,7 @@ pub enum CleanAckOutcome {
 pub enum TryFailBatchTransferOutcome {
     Failed,
     Refreshed,
-    /// the transfer was not failed: the released signed TX could not be revoked (ack.clean
-    /// denied), or the sender proxy no longer knows the operation and it has not expired yet
+    /// The transfer could not safely be failed, e.g. its signed TX may have been released.
     Denied,
 }
 

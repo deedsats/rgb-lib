@@ -1346,6 +1346,13 @@ pub trait WalletCore {
             .map(|u| u.outpoint().to_string())
             .collect();
 
+        // A cancellation can lose to the original even after broadcast. Keep its change
+        // unavailable for new allocations until refresh applies the confirmed RGB state.
+        let pending_cancels: HashSet<String> = txn
+            .pending_cancels()?
+            .into_iter()
+            .filter_map(|b| b.txid)
+            .collect();
         let iter: Box<dyn Iterator<Item = LocalOutput>> = if include_spent {
             Box::new(self.bdk_wallet().list_output())
         } else {
@@ -1355,6 +1362,7 @@ pub trait WalletCore {
         for new_utxo in iter
             .filter(|u| u.keychain == KeychainKind::External)
             .filter(|u| !db_outpoints.contains(&u.outpoint.to_string()))
+            .filter(|u| !pending_cancels.contains(&u.outpoint.txid.to_string()))
         {
             let mut new_db_utxo: DbTxoActMod = new_utxo.clone().into();
             let script = new_utxo.txout.script_pubkey.to_hex_string();

@@ -762,6 +762,28 @@ impl DbTxn {
         Ok(block_on(BatchTransfer::find_by_id(idx).one(self.inner()))?)
     }
 
+    #[cfg(feature = "_online")]
+    pub(crate) fn get_cancel(&self, original_idx: i32) -> Result<Option<DbBatchTransfer>, Error> {
+        Ok(block_on(
+            BatchTransfer::find()
+                .filter(batch_transfer::Column::CancelForIdx.eq(original_idx))
+                .one(self.inner()),
+        )?)
+    }
+
+    #[cfg(feature = "_online")]
+    pub(crate) fn pending_cancels(&self) -> Result<Vec<DbBatchTransfer>, Error> {
+        Ok(block_on(
+            BatchTransfer::find()
+                .filter(batch_transfer::Column::CancelForIdx.is_not_null())
+                .filter(batch_transfer::Column::Status.is_in([
+                    TransferStatus::Initiated,
+                    TransferStatus::WaitingConfirmations,
+                ]))
+                .all(self.inner()),
+        )?)
+    }
+
     pub(crate) fn get_batch_transfers_by_txid(
         &self,
         txid: &str,
@@ -1254,7 +1276,11 @@ impl DbTxn {
         let batch_transfers = select_in_chunks(&batch_transfer_idxs, |chunk| {
             block_on(
                 BatchTransfer::find()
-                    .filter(batch_transfer::Column::Idx.is_in(chunk.iter().copied()))
+                    .filter(
+                        batch_transfer::Column::Idx
+                            .is_in(chunk.iter().copied())
+                            .or(batch_transfer::Column::CancelForIdx.is_in(chunk.iter().copied())),
+                    )
                     .all(self.inner()),
             )
         })?;

@@ -37,6 +37,7 @@ interface RgbLibError {
   BatchTransferNotFound(i32 idx);
   BitcoinNetworkMismatch();
   CannotAbortPendingVanillaTx();
+  CannotCancelBatchTransfer();
   CannotChangeOnline();
   CannotCombinePsbts();
   CannotDeleteBatchTransfer();
@@ -719,6 +720,7 @@ dictionary Transfer {
   sequence<Assignment> assignments;
   TransferKind kind;
   string? txid;
+  string? cancel_txid;
   string? recipient_id;
   Outpoint? receive_utxo;
   sequence<Outpoint> change_utxos;
@@ -1373,6 +1375,17 @@ interface Wallet {
   record<i32, RefreshedTransfer> refresh(
     Online online, string? asset_id, sequence<RefreshFilter> filter,
     boolean skip_sync);
+
+  [Throws=RgbLibError]
+  string? cancel_transfer(
+    Online online, i32 batch_transfer_idx, u64 fee_rate, boolean skip_sync);
+
+  [Throws=RgbLibError]
+  string? cancel_transfer_begin(
+    Online online, i32 batch_transfer_idx, u64 fee_rate, boolean skip_sync);
+
+  [Throws=RgbLibError]
+  string cancel_transfer_end(Online online, string signed_psbt, boolean skip_sync);
 
   [Throws=RgbLibError]
   OperationResult send(

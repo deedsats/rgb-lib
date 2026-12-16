@@ -3,6 +3,8 @@
 //! This module defines the [`Wallet`] and [`MultisigWallet`] structures and related functionality.
 
 pub(crate) mod backup;
+#[cfg(feature = "_online")]
+mod cancel;
 pub(crate) mod core;
 #[cfg(feature = "_online")]
 pub(crate) mod indexer;

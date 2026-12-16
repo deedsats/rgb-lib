@@ -157,20 +157,23 @@ impl WalletOnline for Wallet {
             .map(|u| u.outpoint().to_string())
             .collect();
         let db_utxos: HashSet<String> = HashSet::from_iter(db_utxos);
-        // the TX of an outgoing transfer waiting for the counterparty may have been broadcast by
-        // a recipient, which leaves its inputs unspent in the DB until the next refresh
-        let waiting_counterparty_txids: HashSet<String> = txn
-            .iter_batch_transfers()?
-            .into_iter()
-            .filter(|bt| !bt.incoming && bt.status == TransferStatus::WaitingCounterparty)
-            .filter_map(|bt| bt.txid)
-            .collect();
+        // A recipient can broadcast a send even if send_end was interrupted. Cancels
+        // also leave their inputs unspent in the DB until refresh sees a confirmation.
+        let mut pending_txids = HashSet::new();
+        for bt in txn.iter_batch_transfers()? {
+            if !bt.incoming
+                && (bt.status.waiting_counterparty()
+                    || (bt.cancel_for_idx.is_some() && bt.status.pending())
+                    || (bt.status.initiated() && self.may_have_released_tx(&bt)?))
+                && let Some(txid) = bt.txid
+            {
+                pending_txids.insert(txid);
+            }
+        }
         let spent_by_own_transfers: HashSet<String> = self
             .bdk_wallet()
             .transactions()
-            .filter(|wallet_tx| {
-                waiting_counterparty_txids.contains(&wallet_tx.tx_node.txid.to_string())
-            })
+            .filter(|wallet_tx| pending_txids.contains(&wallet_tx.tx_node.txid.to_string()))
             .flat_map(|wallet_tx| {
                 wallet_tx
                     .tx_node
@@ -1022,7 +1025,7 @@ impl Wallet {
         })
     }
 
-    fn check_xprv(&self) -> Result<(), Error> {
+    pub(super) fn check_xprv(&self) -> Result<(), Error> {
         if self.watch_only() {
             error!(self.logger(), "Invalid operation for a watch only wallet");
             return Err(Error::WatchOnly);

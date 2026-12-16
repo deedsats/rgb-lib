@@ -2816,13 +2816,12 @@ fn forged_ack_signature_rejected() {
 
 /// The sender proxy serves an ACK whose signature doesn't verify against the recipient pubkey
 /// (simulated by corrupting the pubkey the sender stored for the recipient): the sender trusts
-/// neither the ACK nor the proxy and, since the TX may have been released, cannot fail the
-/// transfer until its broadcast deadline (expiration plus the sender proxy retention grace) has
-/// passed on the proxy's clock too (`v1.0-changes-spec.md` 6.3).
+/// neither the ACK nor the proxy. Its TX may have been released even after the deadline
+/// passes, so the sender keeps the inputs reserved.
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
-fn invalid_ack_signature_fails_once_expired() {
+fn invalid_ack_signature_stays_pending_after_expiration() {
     initialize();
 
     let amount: u64 = 66;
@@ -2901,7 +2900,7 @@ fn invalid_ack_signature_fails_once_expired() {
         Some(Error::InvalidContentSignature)
     ));
     assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingCounterparty));
-    let assert_cannot_fail_yet = |party: &mut SinglesigParty| {
+    let assert_cannot_fail = |party: &mut SinglesigParty| {
         let res = party.fail_transfers(Some(batch_transfer_idx), false, false);
         assert!(
             matches!(res, Err(Error::CannotFailBatchTransfer)),
@@ -2912,7 +2911,7 @@ fn invalid_ack_signature_fails_once_expired() {
             party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingCounterparty)
         );
     };
-    assert_cannot_fail_yet(&mut party);
+    assert_cannot_fail(&mut party);
     let sleep_until = |timestamp: i64| {
         let sleep_secs = std::cmp::max(timestamp - now().unix_timestamp(), 0) as u64;
         std::thread::sleep(Duration::from_secs(sleep_secs));
@@ -2926,14 +2925,16 @@ fn invalid_ack_signature_fails_once_expired() {
         refresh_res[&batch_transfer_idx].failure,
         Some(Error::InvalidContentSignature)
     ));
-    assert_cannot_fail_yet(&mut party);
+    assert_cannot_fail(&mut party);
 
-    // once the broadcast deadline has passed on the proxy's clock too, the TX (not on-chain) can no
-    // longer be handed out and the transfer is failed
+    // Even after the deadline a recipient could broadcast a previously released TX.
     sleep_until(expiration + i64::from(retention_grace) + i64::from(skew_margin) + 2);
     let refresh_res = party.refresh_result(None, &[]).unwrap();
-    assert!(refresh_res[&batch_transfer_idx].failure.is_none());
-    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Failed));
+    assert_eq!(
+        refresh_res[&batch_transfer_idx].failure,
+        Some(Error::InvalidContentSignature)
+    );
+    assert_cannot_fail(&mut party);
 
     // recipient 1 polls again: the proxy reports the operation expired and its transfer fails too
     rcv_party_1.wait_for_transfer_status_recipient(
@@ -2946,7 +2947,7 @@ fn invalid_ack_signature_fails_once_expired() {
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
-fn malformed_ack_signature_fails_once_expired() {
+fn malformed_ack_signature_stays_pending_after_expiration() {
     bad_ack_signature(|tid| serde_json::json!({ (tid): "not hex" }), false);
 }
 
@@ -3060,8 +3061,7 @@ fn bad_ack_signature(signatures: impl FnOnce(&str) -> Value, broadcast: bool) {
         sleep_until(expiration + i64::from(skew_margin) + 2);
         assert_waiting(&mut party);
         sleep_until(expiration + i64::from(retention_grace) + i64::from(skew_margin) + 2);
-        assert!(party.fail_transfers_single(batch_transfer_idx));
-        assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Failed));
+        assert_waiting(&mut party);
     }
     ack_mock.assert();
 }
@@ -3419,9 +3419,7 @@ fn sender_expired_after_recipient_ack() {
 
 /// The sender proxy drops its data (e.g. a reset) while outgoing operations are pending: ack.get
 /// reports them as unknown, which the sender tolerates by resolving each one via the chain. An
-/// operation whose TX is not on-chain can only be failed once its broadcast deadline (expiration
-/// plus the sender proxy retention grace) has passed on the proxy's clock too
-/// (`v1.0-changes-spec.md` 6.2).
+/// operation whose TX is missing needs a confirmed cancellation even past its deadline.
 #[cfg(feature = "electrum")]
 #[test]
 #[serial]
@@ -3526,7 +3524,7 @@ fn sender_proxy_lost_operation() {
     );
     assert!(party.check_test_transfer_status_sender(&txid_2, TransferStatus::WaitingCounterparty));
     assert!(party.check_test_transfer_status_sender(&txid_3, TransferStatus::WaitingCounterparty));
-    let assert_cannot_fail_yet = |party: &mut SinglesigParty| {
+    let assert_cannot_fail = |party: &mut SinglesigParty| {
         let res = party.fail_transfers(Some(batch_transfer_2.idx), false, false);
         assert!(
             matches!(res, Err(Error::CannotFailBatchTransfer)),
@@ -3548,29 +3546,116 @@ fn sender_proxy_lost_operation() {
         "the operations expired before the check: the test setup took longer than the expiration \
         margin, use a later expiration"
     );
-    assert_cannot_fail_yet(&mut party);
+    assert_cannot_fail(&mut party);
 
     // past the expiration, on the proxy's clock too, they still cannot be failed: the proxy might
     // recover the operations and hand out the released TXs until the end of its retention grace
     sleep_until(expiration + i64::from(skew_margin) + 2);
-    assert_cannot_fail_yet(&mut party);
+    assert_cannot_fail(&mut party);
 
-    // once the broadcast deadline has passed on the proxy's clock too, nothing is left to wait for
-    // and they can be failed, both deliberately and as expired
+    // The deadline cannot invalidate a released TX. Cancel transfer 2 on chain.
     sleep_until(expiration + i64::from(retention_grace) + i64::from(skew_margin) + 2);
-    assert!(party.fail_transfers_single(batch_transfer_2.idx));
-    assert!(party.check_test_transfer_status_sender(&txid_2, TransferStatus::Failed));
-    assert!(party.fail_transfers_all());
-    assert!(party.check_test_transfer_status_sender(&txid_3, TransferStatus::Failed));
+    assert_cannot_fail(&mut party);
+    let cancel_txid = party
+        .wallet
+        .cancel_transfer(party.online, batch_transfer_2.idx, FEE_RATE, false)
+        .unwrap()
+        .unwrap();
+    mine(false);
+    party.wait_for_transfer_status_sender(Some(&asset_2.asset_id), &txid_2, TransferStatus::Failed);
+    assert_eq!(party.get_asset_balance(&asset_2.asset_id).spendable, AMOUNT);
+    let transfers = party.list_transfers(Some(&asset_2.asset_id));
+    assert_eq!(transfers.len(), 2);
+    assert_eq!(transfers[1].cancel_txid, Some(cancel_txid));
+    assert!(party.check_test_transfer_status_sender(&txid_3, TransferStatus::WaitingCounterparty));
 
     // transfer 1 settles on both sides
-    mine(false);
     rcv_party_1.wait_for_transfer_status_recipient(
         None,
         &receive_data_1.recipient_id,
         TransferStatus::Settled,
     );
-    party.wait_for_transfer_status_sender(None, &txid_1, TransferStatus::Settled);
+    party.wait_for_transfer_status_sender(
+        Some(&asset_1.asset_id),
+        &txid_1,
+        TransferStatus::Settled,
+    );
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn cancel_before_ack_revokes_without_transaction() {
+    initialize();
+    let mut sender = get_funded_party!();
+    let mut receiver = get_funded_party!();
+    let asset = sender.issue_asset_nia(None);
+    let recipients = blind_recipient_map(
+        &asset.asset_id,
+        &receiver.blind_receive(),
+        Assignment::Fungible(66),
+    );
+    let sent = sender.send(recipients, FEE_RATE, None);
+    assert_eq!(
+        sender
+            .wallet
+            .cancel_transfer_begin(sender.online, sent.batch_transfer_idx, FEE_RATE, false)
+            .unwrap(),
+        None
+    );
+    assert!(sender.check_test_transfer_status_sender(&sent.txid, TransferStatus::Failed));
+    assert_eq!(sender.get_asset_balance(&asset.asset_id).spendable, AMOUNT);
+    assert!(
+        sender.list_transfers(Some(&asset.asset_id))[1]
+            .cancel_txid
+            .is_none()
+    );
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn cancel_after_interrupted_send_released_by_proxy() {
+    initialize();
+    let mut sender = get_funded_party!();
+    let mut receiver = get_funded_party!();
+    let asset = sender.issue_asset_nia(None);
+    let invoice = receiver.blind_receive();
+    let signed = send_post_error_begin(
+        &mut sender,
+        &asset.asset_id,
+        66,
+        &invoice,
+        &PROXY_ENDPOINT,
+        &PROXY_ENDPOINT,
+    );
+    let txid = psbt_txid(&signed);
+    MOCK_SEND_END_CRASH.replace(Some(()));
+    let interrupted = sender.wallet.send_end(sender.online, signed);
+    assert_matches!(interrupted, Err(Error::Internal { .. }));
+    let idx = send_post_error_initiated(&mut sender, &asset.asset_id);
+
+    // The proxy releases the TX on ACK, but the recipient cannot broadcast it.
+    MOCK_BROADCAST_FAILURES.replace(1);
+    receiver.refresh_result(None, &[]).unwrap();
+    assert_eq!(MOCK_BROADCAST_FAILURES.take(), 0);
+    assert_eq!(
+        sender.fail_transfers(Some(idx), false, false),
+        Err(Error::CannotFailBatchTransfer)
+    );
+    let cancel_txid = sender
+        .wallet
+        .cancel_transfer(sender.online, idx, FEE_RATE, false)
+        .unwrap()
+        .unwrap();
+    assert!(sender.check_test_transfer_status_sender(&txid, TransferStatus::Initiated));
+    mine(false);
+    sender.wait_for_transfer_status_sender(None, &txid, TransferStatus::Failed);
+    assert_eq!(sender.get_asset_balance(&asset.asset_id).spendable, AMOUNT);
+    assert_eq!(
+        sender.list_transfers(Some(&asset.asset_id))[1].cancel_txid,
+        Some(cancel_txid)
+    );
 }
 
 #[cfg(feature = "electrum")]

@@ -430,6 +430,7 @@ pub struct Transfer {
     pub assignments: Vec<Assignment>,
     pub kind: TransferKind,
     pub txid: Option<String>,
+    pub cancel_txid: Option<String>,
     pub recipient_id: Option<String>,
     pub receive_utxo: Option<Outpoint>,
     pub change_utxos: Vec<Outpoint>,
@@ -453,6 +454,7 @@ impl From<RgbLibTransfer> for Transfer {
             assignments: orig.assignments.into_iter().map(|a| a.into()).collect(),
             kind: orig.kind,
             txid: orig.txid,
+            cancel_txid: orig.cancel_txid,
             recipient_id: orig.recipient_id,
             receive_utxo: orig.receive_utxo,
             change_utxos: orig.change_utxos,
@@ -478,6 +480,7 @@ impl From<Transfer> for RgbLibTransfer {
             assignments: orig.assignments.into_iter().map(|a| a.into()).collect(),
             kind: orig.kind,
             txid: orig.txid,
+            cancel_txid: orig.cancel_txid,
             recipient_id: orig.recipient_id,
             receive_utxo: orig.receive_utxo,
             change_utxos: orig.change_utxos,
@@ -2192,6 +2195,38 @@ impl Wallet {
     ) -> Result<HashMap<i32, RefreshedTransfer>, RgbLibError> {
         self._get_wallet()
             .refresh(online, asset_id, filter, skip_sync)
+    }
+
+    fn cancel_transfer(
+        &self,
+        online: Online,
+        batch_transfer_idx: i32,
+        fee_rate: u64,
+        skip_sync: bool,
+    ) -> Result<Option<String>, RgbLibError> {
+        self._get_wallet()
+            .cancel_transfer(online, batch_transfer_idx, fee_rate, skip_sync)
+    }
+
+    fn cancel_transfer_begin(
+        &self,
+        online: Online,
+        batch_transfer_idx: i32,
+        fee_rate: u64,
+        skip_sync: bool,
+    ) -> Result<Option<String>, RgbLibError> {
+        self._get_wallet()
+            .cancel_transfer_begin(online, batch_transfer_idx, fee_rate, skip_sync)
+    }
+
+    fn cancel_transfer_end(
+        &self,
+        online: Online,
+        signed_psbt: String,
+        skip_sync: bool,
+    ) -> Result<String, RgbLibError> {
+        self._get_wallet()
+            .cancel_transfer_end(online, signed_psbt, skip_sync)
     }
 
     fn send(

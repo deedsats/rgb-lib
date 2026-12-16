@@ -3129,6 +3129,10 @@ pub trait WalletOffline: WalletBackup {
         } = db_data;
         let asset_transfers: HashMap<i32, DbAssetTransfer> =
             asset_transfers.into_iter().map(|a| (a.idx, a)).collect();
+        let cancel_txids: HashMap<i32, String> = batch_transfers
+            .iter()
+            .filter_map(|b| Some((b.cancel_for_idx?, b.txid.clone()?)))
+            .collect();
         let batch_transfers: HashMap<i32, DbBatchTransfer> =
             batch_transfers.into_iter().map(|b| (b.idx, b)).collect();
         let colorings_by_asset_transfer = group_colorings_by_asset_transfer(colorings);
@@ -3176,7 +3180,12 @@ pub trait WalletOffline: WalletBackup {
                     .iter()
                     .find(|(tte, _)| tte.kind == TransportEndpointKind::SenderProxy)
                     .map(|(_, ce)| ce.endpoint.clone());
-                Ok(t.to_transfer(td, transport_endpoints, sender_transport_endpoint))
+                Ok(t.to_transfer(
+                    td,
+                    cancel_txids.get(&batch_transfer.idx).cloned(),
+                    transport_endpoints,
+                    sender_transport_endpoint,
+                ))
             })
             .collect()
     }
@@ -3609,6 +3618,10 @@ pub trait WalletOffline: WalletBackup {
         let info_contents: InfoBatchTransfer =
             serde_json::from_str(&serialized_info).map_err(InternalError::from)?;
 
+        // Cancellations have no main transition and may have no fascia at all.
+        if info_contents.transfers.is_empty() {
+            return Err(Error::WrongOperation { txid });
+        }
         let fascia = read_fascia(&transfer_dir.join(FASCIA_FILE))?;
 
         Ok((txid, transfer_dir, info_contents, fascia))

@@ -88,6 +88,16 @@ where
     }
 }
 
+impl From<Result<Option<String>, Error>> for CResultString {
+    fn from(result: Result<Option<String>, Error>) -> Self {
+        match result {
+            Ok(Some(s)) => Ok(s).into(),
+            Ok(None) => Ok(()).into(),
+            Err(e) => Result::<String, _>::Err(e).into(),
+        }
+    }
+}
+
 impl From<Result<(), Error>> for CResultString
 where
     Error: std::fmt::Debug,
@@ -315,6 +325,52 @@ pub(crate) fn check_indexer_url(
     let res =
         rgb_lib::wallet::check_indexer_url(&indexer_url, bitcoind_auth.as_ref(), bitcoin_network)?;
     Ok(serde_json::to_string(&res)?)
+}
+
+pub(crate) fn cancel_transfer(
+    wallet: &COpaqueStruct,
+    online: *const c_char,
+    batch_transfer_idx: *const c_char,
+    fee_rate: *const c_char,
+    skip_sync: bool,
+) -> Result<Option<String>, Error> {
+    let wallet = Wallet::from_opaque(wallet)?;
+    Ok(wallet.cancel_transfer(
+        convert_online(online)?,
+        ptr_to_num(batch_transfer_idx)?,
+        ptr_to_num(fee_rate)?,
+        skip_sync,
+    )?)
+}
+
+pub(crate) fn cancel_transfer_begin(
+    wallet: &COpaqueStruct,
+    online: *const c_char,
+    batch_transfer_idx: *const c_char,
+    fee_rate: *const c_char,
+    skip_sync: bool,
+) -> Result<Option<String>, Error> {
+    let wallet = Wallet::from_opaque(wallet)?;
+    Ok(wallet.cancel_transfer_begin(
+        convert_online(online)?,
+        ptr_to_num(batch_transfer_idx)?,
+        ptr_to_num(fee_rate)?,
+        skip_sync,
+    )?)
+}
+
+pub(crate) fn cancel_transfer_end(
+    wallet: &COpaqueStruct,
+    online: *const c_char,
+    signed_psbt: *const c_char,
+    skip_sync: bool,
+) -> Result<String, Error> {
+    let wallet = Wallet::from_opaque(wallet)?;
+    Ok(wallet.cancel_transfer_end(
+        convert_online(online)?,
+        ptr_to_string(signed_psbt),
+        skip_sync,
+    )?)
 }
 
 pub(crate) fn create_utxos(
