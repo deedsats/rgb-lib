@@ -27,7 +27,7 @@ use amplify::set;
 use bdk_wallet::bitcoin::Denomination;
 use bdk_wallet::descriptor::ExtendedDescriptor;
 #[cfg(feature = "electrum")]
-use biscuit_auth::{KeyPair, builder::date, macros::*};
+use biscuit_auth::{PrivateKey, builder::date, macros::*};
 use once_cell::sync::Lazy;
 #[cfg(feature = "electrum")]
 use regex::RegexSet;
@@ -729,6 +729,8 @@ mod delete_transfers;
 #[cfg(feature = "electrum")]
 mod drain_to;
 #[cfg(feature = "electrum")]
+mod dry_run;
+#[cfg(feature = "electrum")]
 mod export_contract;
 #[cfg(feature = "electrum")]
 mod fail_transfers;
@@ -756,6 +758,7 @@ mod inflate;
 mod inspect_consignment;
 #[cfg(feature = "electrum")]
 mod inspect_fascia;
+mod inspect_psbt;
 #[cfg(feature = "electrum")]
 mod invoice_reuse;
 #[cfg(feature = "electrum")]

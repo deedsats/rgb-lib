@@ -515,9 +515,12 @@ pub(crate) trait OfflineSigParty {
         opouts
     }
 
-    /// opouts of the asset on each unspent UTXO hosting any, in the order inputs are selected from
+    /// opouts and states of the asset on each unspent UTXO hosting any, in input selection order
     #[cfg(feature = "electrum")]
-    fn extract_opouts_by_utxo(&self, asset_id: &str) -> Vec<(OutPoint, Vec<Opout>)> {
+    fn extract_opouts_by_utxo(
+        &self,
+        asset_id: &str,
+    ) -> Vec<(OutPoint, Vec<(Opout, AllocatedState)>)> {
         let contract_id = ContractId::from_str(asset_id).unwrap();
         let txn = self.wlt().database().begin_transaction().unwrap();
         let unspent_txos = txn.get_unspent_txos(vec![]).unwrap();
@@ -530,7 +533,7 @@ pub(crate) trait OfflineSigParty {
                 .contract_assignments_for(contract_id, [outpoint])
                 .unwrap()
             {
-                opouts.extend(opout_state_map.into_keys());
+                opouts.extend(opout_state_map);
             }
             if !opouts.is_empty() {
                 opouts_by_utxo.push((outpoint, opouts));
@@ -1424,7 +1427,7 @@ impl<T: OfflineSigParty<W = Wallet>> SinglesigWalletParty for T {
         reject_list_address: Option<String>,
     ) -> Result<AssetBFA, Error> {
         self.wlt_mut().issue_asset_bfa(
-            TICKER.to_string(),
+            Some(TICKER.to_string()),
             NAME.to_string(),
             PRECISION,
             mint_rights,
@@ -1491,7 +1494,7 @@ impl<T: OfflineSigParty<W = Wallet>> SinglesigWalletParty for T {
             vec![AMOUNT_INFLATION]
         };
         self.wlt_mut().issue_asset_ifa(
-            TICKER.to_string(),
+            Some(TICKER.to_string()),
             NAME.to_string(),
             PRECISION,
             amounts,
@@ -1728,7 +1731,7 @@ impl SinglesigParty {
             burn_reason.map(str::to_string),
             FEE_RATE,
             MIN_CONFIRMATIONS,
-            true,
+            false,
         )
     }
 
@@ -1787,7 +1790,7 @@ impl SinglesigParty {
         fee_rate: u64,
     ) -> Result<String, Error> {
         self.wallet
-            .create_utxos_begin(self.online, up_to, num, size, fee_rate, false, true)
+            .create_utxos_begin(self.online, up_to, num, size, fee_rate, false, false)
     }
 
     #[cfg(feature = "_online")]
@@ -1821,7 +1824,7 @@ impl SinglesigParty {
             inflation_amounts.to_vec(),
             FEE_RATE,
             MIN_CONFIRMATIONS,
-            true,
+            false,
         )
     }
 
@@ -2090,7 +2093,7 @@ impl SinglesigParty {
         fee_rate: u64,
     ) -> Result<String, Error> {
         self.wallet
-            .drain_to_begin(self.online, address.to_string(), fee_rate, true)
+            .drain_to_begin(self.online, address.to_string(), fee_rate, false)
     }
 
     /// The first script of the keychain, the one reused for the outputs the wallet creates for
