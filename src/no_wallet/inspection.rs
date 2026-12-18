@@ -65,7 +65,11 @@ pub struct RgbOutputInfo {
     /// The recipient ID of the blinded receive the output is allocated to (if the seal is
     /// concealed)
     pub recipient_id: Option<String>,
-    /// Whether this output belongs to the wallet (`None` when inspecting without a wallet)
+    /// Whether this output belongs to the wallet (`None` when inspecting without a wallet). An
+    /// output on an outpoint of the wallet that is already spent, also by the inspected
+    /// transaction, doesn't, as the wallet can't spend it. This uses the data of the last sync of
+    /// the wallet, so an outpoint spent by another transaction after that is still reported as
+    /// the wallet's
     pub is_ours: Option<bool>,
     /// Whether this output belongs to a terminal operation of the consignment, a transition
     /// nothing in the consignment builds on, so to what the consignment proves rather than to its
@@ -889,20 +893,19 @@ fn genesis_info(
                 global(contract_id, genesis, GS_PRECISION)?.ok_or(missing(GS_PRECISION))?;
             (name, None, details, precision)
         }
-        AssetSchema::Nia | AssetSchema::Uda | AssetSchema::Ifa => {
+        AssetSchema::Nia | AssetSchema::Uda => {
             let spec: AssetSpec =
                 global(contract_id, genesis, GS_NOMINAL)?.ok_or(missing(GS_NOMINAL))?;
             let ticker = spec.ticker.to_string();
             (spec.name, Some(ticker), spec.details, spec.precision)
         }
-        AssetSchema::Bfa => {
-            let ticker: UnicodeTicker =
-                global(contract_id, genesis, GS_TICKER)?.ok_or(missing(GS_TICKER))?;
+        AssetSchema::Ifa | AssetSchema::Bfa => {
+            let ticker: Option<UnicodeTicker> = global(contract_id, genesis, GS_TICKER)?;
             let name: Name = global(contract_id, genesis, GS_NAME)?.ok_or(missing(GS_NAME))?;
             let details: Option<Details> = global(contract_id, genesis, GS_DETAILS)?;
             let precision: Precision =
                 global(contract_id, genesis, GS_PRECISION)?.ok_or(missing(GS_PRECISION))?;
-            (name, Some(ticker.to_string()), details, precision)
+            (name, ticker.map(|t| t.to_string()), details, precision)
         }
     };
 

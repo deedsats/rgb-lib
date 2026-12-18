@@ -52,17 +52,20 @@ fn inspect_send_schema_rules(
             MIN_CONFIRMATIONS,
             default_send_expiration(),
             Some(PROXY_ENDPOINT.clone()),
-            true,
+            false,
         )
         .unwrap();
-    inspect_schema_rules(
+    let transition_types = inspect_schema_rules(
         party,
         &res.psbt,
-        &res.details.fascia_path,
+        res.details.fascia_path.as_ref().unwrap(),
         res.details.entropy,
         asset_id,
         AssetSchema::Bfa,
-    )
+    );
+    // the send was only begun to inspect it
+    assert!(party.fail_transfers_single(res.batch_transfer_idx.unwrap()));
+    transition_types
 }
 
 #[cfg(feature = "electrum")]
@@ -334,7 +337,7 @@ fn success() {
     assert_eq!(bfa_assets.len(), 1);
     let rcv_asset = bfa_assets.last().unwrap();
     assert_eq!(rcv_asset.asset_id, asset.asset_id);
-    assert_eq!(rcv_asset.ticker, TICKER);
+    assert_eq!(rcv_asset.ticker.as_deref(), Some(TICKER));
     assert_eq!(rcv_asset.name, NAME);
     assert_eq!(rcv_asset.precision, PRECISION);
     assert_eq!(
@@ -920,7 +923,7 @@ fn checked_mint_reject_list_not_repeated() {
         .extract_opouts_by_utxo(&asset.asset_id)
         .into_iter()
         .flat_map(|(_, opouts)| opouts)
-        .map(|o| (o, true))
+        .map(|(opout, _)| (opout, true))
         .collect();
 
     // the recipient checks the mint
@@ -1091,7 +1094,7 @@ fn locked_mint_not_refused() {
         .extract_opouts_by_utxo(&asset.asset_id)
         .into_iter()
         .flat_map(|(_, opouts)| opouts)
-        .map(|o| (o, true))
+        .map(|(opout, _)| (opout, true))
         .collect();
     let receive_data = rcv_party.blind_receive();
     let (res, _) = mint_locked_before_check(
@@ -2281,7 +2284,7 @@ fn fail() {
     let asset_wrong_chain = party
         .wlt()
         .issue_asset_bfa(
-            TICKER.to_string(),
+            Some(TICKER.to_string()),
             NAME.to_string(),
             PRECISION,
             2,
@@ -2804,7 +2807,7 @@ fn reject_list() {
         .extract_opouts_by_utxo(&asset.asset_id)
         .into_iter()
         .flat_map(|(_, opouts)| opouts)
-        .map(|o| (o, true))
+        .map(|(opout, _)| (opout, true))
         .collect();
     assert_eq!(mint_right_opouts.len(), 2);
     reject_list_append(&reject_list_contract.address, &mint_right_opouts);
@@ -2870,7 +2873,7 @@ fn reject_list_moved_rights() {
 
     // reject the first 2 mint rights to be selected: the mint retries with the next one and moves
     // the rejected rights, each to its own UTXO, as a UTXO holds at most one mint right
-    let rejected_rights = [(rights[0].1[0], true), (rights[1].1[0], true)];
+    let rejected_rights = [(rights[0].1[0].0, true), (rights[1].1[0].0, true)];
     reject_list_append(&reject_list_contract.address, &rejected_rights);
     evm_mine(EVM_FINALITY_DEPTH);
     mint(&mut party, &mut rcv_party);
@@ -2882,7 +2885,7 @@ fn reject_list_moved_rights() {
     // moves the rejected one, still leaving a single mint right on each UTXO
     let allowed_rights = rejected_rights.map(|(opout, _)| (opout, false));
     reject_list_append(&reject_list_contract.address, &allowed_rights);
-    reject_list_append(&reject_list_contract.address, &[(rights[0].1[0], true)]);
+    reject_list_append(&reject_list_contract.address, &[(rights[0].1[0].0, true)]);
     evm_mine(EVM_FINALITY_DEPTH);
     mint(&mut party, &mut rcv_party);
     let rights = party.extract_opouts_by_utxo(&asset.asset_id);

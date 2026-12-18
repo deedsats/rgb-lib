@@ -31,7 +31,7 @@ fn fail() {
         .wallet
         .inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -41,7 +41,7 @@ fn fail() {
     // an entropy that isn't the one the fascia carries
     let result = party.wallet.inspect_fascia(
         res.psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy.wrapping_add(1)),
         MAX_FASCIA_SIZE,
         MAX_FASCIA_BUNDLES,
@@ -50,7 +50,7 @@ fn fail() {
         if d.contains(&format!("built with entropy {}, not the given", details.entropy)));
 
     // inspect the PSBT against a tampered version of the fascia the wallet saved
-    let fascia = read_fascia(Path::new(&details.fascia_path)).unwrap();
+    let fascia = read_fascia(Path::new(details.fascia_path.as_ref().unwrap())).unwrap();
     let fascia_json = serde_json::to_value(&fascia).unwrap();
     let inspect_tampered = |wallet: &Wallet, tampered_json: Value, entropy: Option<u64>| {
         let tampered_fascia: Fascia = serde_json::from_value(tampered_json).unwrap();
@@ -108,19 +108,21 @@ fn fail() {
 
     // a fascia file larger than the given maximum, with or without a wallet, while one as large is
     // inspected
-    let fascia_size = fs::metadata(&details.fascia_path).unwrap().len();
+    let fascia_size = fs::metadata(details.fascia_path.as_ref().unwrap())
+        .unwrap()
+        .len();
     let result = party.wallet.inspect_fascia(
         res.psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy),
         fascia_size - 1,
         MAX_FASCIA_BUNDLES,
     );
     assert_matches!(result, Err(Error::FileTooLarge { file_path, max_size })
-        if file_path == details.fascia_path && max_size == fascia_size - 1);
+        if details.fascia_path.as_ref() == Some(&file_path) && max_size == fascia_size - 1);
     let result = inspect_fascia(
         res.psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy),
         fascia_size - 1,
         MAX_FASCIA_BUNDLES,
@@ -128,12 +130,12 @@ fn fail() {
         None,
     );
     assert_matches!(result, Err(Error::FileTooLarge { file_path, max_size })
-        if file_path == details.fascia_path && max_size == fascia_size - 1);
+        if details.fascia_path.as_ref() == Some(&file_path) && max_size == fascia_size - 1);
     party
         .wallet
         .inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             fascia_size,
             MAX_FASCIA_BUNDLES,
@@ -142,7 +144,7 @@ fn fail() {
 
     // a fascia file with data after the fascia
     let trailing_file = tempfile::NamedTempFile::with_prefix("inspect_fascia::").unwrap();
-    let mut trailing_bytes = fs::read(&details.fascia_path).unwrap();
+    let mut trailing_bytes = fs::read(details.fascia_path.as_ref().unwrap()).unwrap();
     trailing_bytes.push(0);
     fs::write(trailing_file.path(), trailing_bytes).unwrap();
     let trailing_path = trailing_file.path().to_string_lossy().to_string();
@@ -161,7 +163,7 @@ fn fail() {
     // as many is inspected
     let result = party.wallet.inspect_fascia(
         res.psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy),
         MAX_FASCIA_SIZE,
         0,
@@ -170,7 +172,7 @@ fn fail() {
         if d == "fascia bundle count 1 exceeds the maximum of 0");
     let result = inspect_fascia(
         res.psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy),
         MAX_FASCIA_SIZE,
         0,
@@ -183,7 +185,7 @@ fn fail() {
         .wallet
         .inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             1,
@@ -242,7 +244,7 @@ fn fail_ignored_commitment() {
         .wallet
         .inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -267,7 +269,7 @@ fn fail_ignored_commitment() {
             },
         );
         psbt.outputs.insert(index, Default::default());
-        let mut fascia = read_fascia(Path::new(&details.fascia_path)).unwrap();
+        let mut fascia = read_fascia(Path::new(details.fascia_path.as_ref().unwrap())).unwrap();
         fascia.update_witness_tx(psbt.unsigned_tx.clone());
         let fascia_file = tempfile::NamedTempFile::with_prefix("inspect_fascia::").unwrap();
         write_fascia(fascia_file.path(), &fascia).unwrap();
@@ -336,7 +338,7 @@ fn fail_concealed_bundle_input() {
         .wallet
         .inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -344,7 +346,7 @@ fn fail_concealed_bundle_input() {
         .unwrap();
 
     // the split transition, the one whose output the burn spends
-    let fascia = read_fascia(Path::new(&details.fascia_path)).unwrap();
+    let fascia = read_fascia(Path::new(details.fascia_path.as_ref().unwrap())).unwrap();
     let bundle = fascia.bundles().values().next().unwrap();
     assert_eq!(bundle.known_transitions.len(), 2);
     let spent_opids: Vec<OpId> = bundle
@@ -430,14 +432,14 @@ fn fail_undisclosed_transition() {
         .wallet
         .inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
         )
         .unwrap();
 
-    let fascia = read_fascia(Path::new(&details.fascia_path)).unwrap();
+    let fascia = read_fascia(Path::new(details.fascia_path.as_ref().unwrap())).unwrap();
     let bundle = fascia.bundles().values().next().unwrap();
     assert_eq!(bundle.known_transitions.len(), 2);
     let burn_count = bundle
@@ -535,7 +537,7 @@ fn without_wallet() {
         .wallet
         .inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -543,7 +545,7 @@ fn without_wallet() {
         .unwrap();
     let inspection = inspect_fascia(
         res.psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy),
         MAX_FASCIA_SIZE,
         MAX_FASCIA_BUNDLES,
@@ -554,7 +556,7 @@ fn without_wallet() {
     // the fascia carries the entropy its MPC commitment was built with, so giving it is optional
     let inspection_no_entropy = inspect_fascia(
         res.psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         None,
         MAX_FASCIA_SIZE,
         MAX_FASCIA_BUNDLES,
@@ -583,7 +585,7 @@ fn without_wallet() {
     let inspect_with_schemas = |asset_schemas: HashMap<String, AssetSchema>| {
         inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -704,7 +706,7 @@ fn without_wallet() {
     assert_eq!(concealed[0].assignment, Assignment::Fungible(amount_blind));
     let testnet_inspection = inspect_fascia(
         res.psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy),
         MAX_FASCIA_SIZE,
         MAX_FASCIA_BUNDLES,
@@ -726,7 +728,7 @@ fn without_wallet() {
     // a given entropy has to be the one the fascia carries
     let result = inspect_fascia(
         res.psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy.wrapping_add(1)),
         MAX_FASCIA_SIZE,
         MAX_FASCIA_BUNDLES,
@@ -743,7 +745,7 @@ fn without_wallet() {
     let other_psbt = other_psbt.to_string();
     let result = inspect_fascia(
         other_psbt.clone(),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy),
         MAX_FASCIA_SIZE,
         MAX_FASCIA_BUNDLES,
@@ -753,7 +755,7 @@ fn without_wallet() {
     assert_matches!(result, Err(Error::RgbInspection { details: d }) if d.contains("does not match PSBT TXID"));
     let result = party.wallet.inspect_fascia(
         other_psbt,
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy),
         MAX_FASCIA_SIZE,
         MAX_FASCIA_BUNDLES,
@@ -763,7 +765,7 @@ fn without_wallet() {
     // the PSBT and the fascia file have to be valid
     let result = inspect_fascia(
         s!("invalid"),
-        details.fascia_path.clone(),
+        details.fascia_path.clone().unwrap(),
         Some(details.entropy),
         MAX_FASCIA_SIZE,
         MAX_FASCIA_BUNDLES,
@@ -810,7 +812,7 @@ fn schema_rules() {
         let transitions = inspect_schema_rules_transitions(
             &party,
             &res.psbt,
-            &res.details.fascia_path,
+            res.details.fascia_path.as_ref().unwrap(),
             res.details.entropy,
             &asset_id,
             asset_schema,
@@ -843,7 +845,7 @@ fn schema_rules_ifa() {
     let asset = party
         .wallet
         .issue_asset_ifa(
-            TICKER.to_string(),
+            Some(TICKER.to_string()),
             NAME.to_string(),
             PRECISION,
             vec![AMOUNT],
@@ -865,12 +867,14 @@ fn schema_rules_ifa() {
     let transition_types = inspect_schema_rules(
         &party,
         &res.psbt,
-        &res.details.fascia_path,
+        res.details.fascia_path.as_ref().unwrap(),
         res.details.entropy,
         asset_id,
         AssetSchema::Ifa,
     );
     assert_eq!(transition_types, vec![TypeOfTransition::Inflate]);
+    // the operation was only begun to inspect it
+    assert!(party.fail_transfers_single(res.batch_transfer_idx.unwrap()));
 
     // a burn, whose bundle holds the transfer splitting its inputs and the burn itself
     let res = party
@@ -879,7 +883,7 @@ fn schema_rules_ifa() {
     let transition_types = inspect_schema_rules(
         &party,
         &res.psbt,
-        &res.details.fascia_path,
+        res.details.fascia_path.as_ref().unwrap(),
         res.details.entropy,
         asset_id,
         AssetSchema::Ifa,
@@ -888,6 +892,8 @@ fn schema_rules_ifa() {
         transition_types,
         vec![TypeOfTransition::Transfer, TypeOfTransition::Burn]
     );
+    // the operation was only begun to inspect it
+    assert!(party.fail_transfers_single(res.batch_transfer_idx.unwrap()));
 
     // a link
     let res = party
@@ -899,18 +905,20 @@ fn schema_rules_ifa() {
             FEE_RATE,
             MIN_CONFIRMATIONS,
             false,
-            true,
+            false,
         )
         .unwrap();
     let transition_types = inspect_schema_rules(
         &party,
         &res.psbt,
-        &res.details.fascia_path,
+        res.details.fascia_path.as_ref().unwrap(),
         res.details.entropy,
         asset_id,
         AssetSchema::Ifa,
     );
     assert_eq!(transition_types, vec![TypeOfTransition::Link]);
+    // the operation was only begun to inspect it
+    assert!(party.fail_transfers_single(res.batch_transfer_idx.unwrap()));
 
     // a send of assets, of inflation rights and of the link right, each moved by a transfer of its
     // own
@@ -932,7 +940,7 @@ fn schema_rules_ifa() {
     let transition_types = inspect_schema_rules(
         &party,
         &res.psbt,
-        &res.details.fascia_path,
+        res.details.fascia_path.as_ref().unwrap(),
         res.details.entropy,
         asset_id,
         AssetSchema::Ifa,
@@ -967,7 +975,7 @@ fn without_wallet_schema_structure() {
     let inspect = |asset_schema: Option<AssetSchema>| {
         inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -1034,7 +1042,7 @@ fn without_wallet_partial_schemas() {
     let inspect = |asset_schemas: Option<&[(&str, AssetSchema)]>| {
         inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -1113,7 +1121,7 @@ fn without_wallet_partial_schemas() {
         .wallet
         .inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -1153,7 +1161,7 @@ fn fail_schema_script() {
         .wallet
         .inspect_fascia(
             res.psbt.clone(),
-            details.fascia_path.clone(),
+            details.fascia_path.clone().unwrap(),
             Some(details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -1161,7 +1169,7 @@ fn fail_schema_script() {
         .unwrap();
 
     // the transfer the wallet built, changed to assign one more than it spends
-    let fascia = read_fascia(Path::new(&details.fascia_path)).unwrap();
+    let fascia = read_fascia(Path::new(details.fascia_path.as_ref().unwrap())).unwrap();
     assert_eq!(fascia.bundles().len(), 1);
     let (contract_id, bundle) = fascia.bundles().iter().next().unwrap();
     assert_eq!(bundle.known_transitions.len(), 1);
@@ -1188,34 +1196,15 @@ fn fail_schema_script() {
         known_transitions: NonEmptyVec::with(KnownTransition::new(opid, transition)),
     };
 
-    // commit to it as the wallet building the operation does: the PSBT carries the MPC
-    // commitment of the bundle in its OP_RETURN output, the fascia the witness transaction and
-    // the MPC proof
-    let mut source = MultiSource::with_static_entropy(details.entropy);
-    source.messages = MediumOrdMap::from_checked(BTreeMap::from([(
-        ProtocolId::from(*contract_id),
-        Message::from(bundle.bundle_id()),
-    )]));
-    let merkle_tree = MerkleTree::try_commit(&source).unwrap();
-    let mut psbt = Psbt::from_str(&res.psbt).unwrap();
-    let opret_output = psbt
-        .unsigned_tx
-        .output
-        .iter_mut()
-        .find(|o| o.script_pubkey.is_op_return())
-        .unwrap();
-    opret_output.script_pubkey = ScriptBuf::new_op_return(merkle_tree.commit_id().to_byte_array());
-    let mut seal_witness = fascia.seal_witness().clone();
-    seal_witness.tx = psbt.unsigned_tx.clone();
-    seal_witness.mpc_merkle_block = MerkleBlock::from(&merkle_tree);
-    let unbalanced_fascia = Fascia::new(
-        seal_witness,
-        Confined::from_checked(BTreeMap::from([(*contract_id, bundle)])),
+    // commit to it as the wallet building the operation does
+    let (unbalanced_psbt, unbalanced_file) = commit_to_bundles(
+        &Psbt::from_str(&res.psbt).unwrap(),
+        &fascia,
+        details.entropy,
+        BTreeMap::from([(*contract_id, bundle)]),
     );
-    let unbalanced_file = tempfile::NamedTempFile::with_prefix("inspect_fascia::").unwrap();
-    write_fascia(unbalanced_file.path(), &unbalanced_fascia).unwrap();
     let unbalanced_path = unbalanced_file.path().to_string_lossy().to_string();
-    let unbalanced_psbt = psbt.to_string();
+    let unbalanced_psbt = unbalanced_psbt.to_string();
 
     // without a wallet the transfer is inspected, also given the schema of the asset, as only
     // its structure can be checked: the PSBT commits to it and it reports one more in output
@@ -1289,7 +1278,7 @@ fn inflation_rights() {
         .wallet
         .inspect_fascia(
             res.psbt,
-            res.details.fascia_path,
+            res.details.fascia_path.unwrap(),
             Some(res.details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -1351,7 +1340,7 @@ fn link_right() {
         .wallet
         .inspect_fascia(
             res.psbt,
-            res.details.fascia_path,
+            res.details.fascia_path.unwrap(),
             Some(res.details.entropy),
             MAX_FASCIA_SIZE,
             MAX_FASCIA_BUNDLES,
@@ -1370,4 +1359,329 @@ fn link_right() {
         .map(|o| (o.assignment.clone(), o.is_ours))
         .collect();
     assert_eq!(outputs, vec![(Assignment::LinkRight, Some(false))]);
+}
+
+/// An operation spending an output that holds allocations of several contracts has to move them
+/// all, so a fascia with no bundle for one of them, which the PSBT commits to, is refused by the
+/// wallet, which knows the allocations the spent outputs hold, as signing it would lose them.
+/// Without a wallet they aren't known, so the same fascia is inspected.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn fail_omitted_contract() {
+    initialize();
+
+    // wallets
+    let mut party = get_funded_noutxo_party!();
+    let mut rcv_party = get_funded_party!();
+
+    // issue 2 assets on the same UTXO
+    party.create_utxos(true, Some(1), None, FEE_RATE, None);
+    let asset_nia = party.issue_asset_nia(None);
+    let asset_cfa = party.issue_asset_cfa(None, None);
+
+    // send the NIA: the operation also moves the CFA, with an extra transition
+    let receive_data = rcv_party.blind_receive();
+    let recipient_map = blind_recipient_map(
+        &asset_nia.asset_id,
+        &receive_data,
+        Assignment::Fungible(AMOUNT_SMALL),
+    );
+    let res = party.send_begin_result(&recipient_map).unwrap();
+    let details = res.details;
+    party
+        .wallet
+        .inspect_fascia(
+            res.psbt.clone(),
+            details.fascia_path.clone().unwrap(),
+            Some(details.entropy),
+            MAX_FASCIA_SIZE,
+            MAX_FASCIA_BUNDLES,
+        )
+        .unwrap();
+    let fascia = read_fascia(Path::new(details.fascia_path.as_ref().unwrap())).unwrap();
+    assert_eq!(fascia.bundles().len(), 2);
+    let nia_contract_id = ContractId::from_str(&asset_nia.asset_id).unwrap();
+    let nia_bundle = fascia.bundles().get(&nia_contract_id).unwrap().clone();
+
+    // commit to the NIA bundle only, as the wallet building the operation does
+    let (omitting_psbt, omitting_file) = commit_to_bundles(
+        &Psbt::from_str(&res.psbt).unwrap(),
+        &fascia,
+        details.entropy,
+        BTreeMap::from([(nia_contract_id, nia_bundle)]),
+    );
+    let omitting_path = omitting_file.path().to_string_lossy().to_string();
+    let omitting_psbt = omitting_psbt.to_string();
+
+    // without a wallet the fascia is inspected, as the PSBT commits to it
+    let inspection = inspect_fascia(
+        omitting_psbt.clone(),
+        omitting_path.clone(),
+        Some(details.entropy),
+        MAX_FASCIA_SIZE,
+        MAX_FASCIA_BUNDLES,
+        BitcoinNetwork::Regtest,
+        None,
+    )
+    .unwrap();
+    assert_eq!(inspection.operations.len(), 1);
+    assert_eq!(inspection.operations[0].asset_id, asset_nia.asset_id);
+
+    // the wallet knows the spent output also holds the CFA, so it refuses it
+    let result = party.wallet.inspect_fascia(
+        omitting_psbt,
+        omitting_path,
+        Some(details.entropy),
+        MAX_FASCIA_SIZE,
+        MAX_FASCIA_BUNDLES,
+    );
+    assert_matches!(result, Err(Error::RgbInspection { details: d })
+        if d.contains("1 contract(s) the fascia has no bundle for")
+            && d.contains(&asset_cfa.asset_id)
+            && !d.contains(&asset_nia.asset_id));
+}
+
+/// A send prepared to test if the outputs of a fascia inspection are reported as the wallet's,
+/// with an outpoint of the wallet in each of these states.
+struct IsOursSend {
+    /// The PSBT of the send
+    psbt: Psbt,
+    /// The fascia of the send
+    fascia: Fascia,
+    /// The entropy the PSBT commits to the fascia with
+    entropy: u64,
+    /// An outpoint of the wallet that is not spent and that the send doesn't spend
+    unspent_outpoint: Outpoint,
+    /// An outpoint of the wallet that the send spends
+    input_outpoint: Outpoint,
+    /// An outpoint of the wallet that an earlier send already spent
+    spent_outpoint: Outpoint,
+}
+
+/// Issue a NIA asset with `party` and send part of it to `rcv_party` twice: the first send is
+/// completed and spends the UTXO of the issuance, the second one is only started. The second one
+/// is returned, it has one transition, with the change on an output of its own TX.
+fn is_ours_send(party: &mut SinglesigParty, rcv_party: &mut SinglesigParty) -> IsOursSend {
+    // the UTXO the asset is issued on, which the first send spends
+    let asset = party.issue_asset_nia(None);
+    let unspents = party.list_unspents(false);
+    let spent_outpoint = unspents
+        .iter()
+        .find(|u| {
+            u.rgb_allocations
+                .iter()
+                .any(|a| a.asset_id.as_ref() == Some(&asset.asset_id))
+        })
+        .unwrap()
+        .utxo
+        .outpoint
+        .clone();
+    let receive_data = rcv_party.blind_receive();
+    let recipient_map = blind_recipient_map(
+        &asset.asset_id,
+        &receive_data,
+        Assignment::Fungible(AMOUNT_SMALL),
+    );
+    party.send(recipient_map, FEE_RATE, None);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&asset.asset_id));
+    mine(false);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&asset.asset_id));
+    let unspents = party.list_unspents(false);
+    assert!(!unspents.iter().any(|u| u.utxo.outpoint == spent_outpoint));
+
+    // the second send, whose change is the wallet's
+    let receive_data = rcv_party.blind_receive();
+    let recipient_map = blind_recipient_map(
+        &asset.asset_id,
+        &receive_data,
+        Assignment::Fungible(AMOUNT_SMALL),
+    );
+    let res = party.send_begin_result(&recipient_map).unwrap();
+    let details = res.details;
+    let inspection = party
+        .wallet
+        .inspect_fascia(
+            res.psbt.clone(),
+            details.fascia_path.clone().unwrap(),
+            Some(details.entropy),
+            MAX_FASCIA_SIZE,
+            MAX_FASCIA_BUNDLES,
+        )
+        .unwrap();
+    let change_is_ours: Vec<_> = inspection.operations[0].transitions[0]
+        .outputs
+        .iter()
+        .filter(|o| !o.is_concealed)
+        .map(|o| o.is_ours)
+        .collect();
+    assert_eq!(change_is_ours, vec![Some(true)]);
+    let psbt = Psbt::from_str(&res.psbt).unwrap();
+    let psbt_inputs: Vec<Outpoint> = psbt
+        .unsigned_tx
+        .input
+        .iter()
+        .map(|i| Outpoint::from(i.previous_output))
+        .collect();
+    let fascia = read_fascia(Path::new(details.fascia_path.as_ref().unwrap())).unwrap();
+    assert_eq!(fascia.bundles().len(), 1);
+    let bundle = fascia.bundles().values().next().unwrap();
+    assert_eq!(bundle.known_transitions.len(), 1);
+    let unspent_outpoint = unspents
+        .iter()
+        .map(|u| &u.utxo)
+        .find(|u| u.colorable && u.exists && !psbt_inputs.contains(&u.outpoint))
+        .unwrap()
+        .outpoint
+        .clone();
+
+    IsOursSend {
+        psbt,
+        fascia,
+        entropy: details.entropy,
+        unspent_outpoint,
+        input_outpoint: psbt_inputs[0].clone(),
+        spent_outpoint,
+    }
+}
+
+/// Change the transition of the given send to put its change on `seal`, then inspect it with the
+/// wallet of `party` and return if the output on `seal` is reported as the wallet's. The PSBT
+/// commits to the changed transition, as it does when the wallet builds the operation.
+fn is_ours_with_change_seal(
+    party: &SinglesigParty,
+    send: &IsOursSend,
+    seal: BuilderSeal<GraphSeal>,
+) -> Option<bool> {
+    let (contract_id, bundle) = send.fascia.bundles().iter().next().unwrap();
+
+    // put the change on the given seal
+    let mut transition = bundle.known_transitions[0].transition.clone();
+    let Some(TypedAssigns::Fungible(assigns)) = transition.assignments.get(&OS_ASSET) else {
+        panic!("a NIA transfer assigns fungible state");
+    };
+    let mut assigns: Vec<_> = assigns.iter().cloned().collect();
+    let change = assigns
+        .iter_mut()
+        .find(|a| matches!(a.seal, BuilderSeal::Revealed(_)))
+        .unwrap();
+    change.seal = seal;
+    let assigns = TypedAssigns::Fungible(AssignVec::with(
+        NonEmptyVec::try_from_iter(assigns).unwrap(),
+    ));
+    transition.assignments.insert(OS_ASSET, assigns).unwrap();
+
+    // a bundle with the changed transition, which spends the same inputs, and a PSBT that
+    // commits to it, as the wallet building the operation does
+    let opid = transition.id();
+    let input_map: BTreeMap<_, _> = bundle
+        .input_map
+        .keys()
+        .map(|opout| (*opout, opid))
+        .collect();
+    let bundle = TransitionBundle {
+        input_map: Confined::from_checked(input_map),
+        known_transitions: NonEmptyVec::with(KnownTransition::new(opid, transition)),
+    };
+    let (psbt, changed_file) = commit_to_bundles(
+        &send.psbt,
+        &send.fascia,
+        send.entropy,
+        BTreeMap::from([(*contract_id, bundle)]),
+    );
+
+    // inspect it and find the output on the given seal
+    let inspection = party
+        .wallet
+        .inspect_fascia(
+            psbt.to_string(),
+            changed_file.path().to_string_lossy().to_string(),
+            Some(send.entropy),
+            MAX_FASCIA_SIZE,
+            MAX_FASCIA_BUNDLES,
+        )
+        .unwrap();
+    let is_on_seal = |o: &&RgbOutputInfo| match seal {
+        BuilderSeal::Revealed(seal) => {
+            o.txid.as_ref() == Some(&seal.txid.to_string()) && o.vout == Some(seal.vout.into_u32())
+        }
+        BuilderSeal::Concealed(secret_seal) => {
+            let beneficiary = Beneficiary::BlindedSeal(secret_seal);
+            o.recipient_id.as_ref()
+                == Some(&XChainNet::with(party.wallet.chain_net(), beneficiary).to_string())
+        }
+    };
+    let mut outputs = inspection.operations[0].transitions[0]
+        .outputs
+        .iter()
+        .filter(is_on_seal);
+    let output = outputs.next().unwrap();
+    assert!(outputs.next().is_none());
+    output.is_ours
+}
+
+/// An output on an outpoint of the wallet is reported as the wallet's only if the wallet can still
+/// spend it, so not if the outpoint is already spent, by another transaction or by the inspected
+/// one, as the state allocated to it would be lost.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn is_ours_spent_outpoints() {
+    initialize();
+
+    // wallets
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+
+    let send = is_ours_send(&mut party, &mut rcv_party);
+    let is_ours_on = |outpoint: &Outpoint| {
+        is_ours_with_change_seal(&party, &send, BuilderSeal::Revealed(seal_on(outpoint)))
+    };
+
+    // an unspent UTXO of the wallet the operation doesn't spend is the wallet's
+    assert_eq!(is_ours_on(&send.unspent_outpoint), Some(true));
+
+    // an outpoint the operation spends isn't
+    assert_eq!(is_ours_on(&send.input_outpoint), Some(false));
+
+    // an outpoint spent by the first send isn't
+    assert_eq!(is_ours_on(&send.spent_outpoint), Some(false));
+}
+
+/// The same as [`is_ours_spent_outpoints`], with the output on a concealed seal: the wallet knows
+/// the outpoint of a concealed seal it saved (as a blind receive does), so the output is the
+/// wallet's only if the wallet can still spend that outpoint. A concealed seal the wallet doesn't
+/// know is not the wallet's.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn is_ours_spent_outpoints_concealed() {
+    initialize();
+
+    // wallets
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+
+    let send = is_ours_send(&mut party, &mut rcv_party);
+    let is_ours_on = |outpoint: &Outpoint, store: bool| {
+        let seal = seal_on(outpoint);
+        if store {
+            store_secret_seal(&party, seal);
+        }
+        is_ours_with_change_seal(&party, &send, BuilderSeal::Concealed(seal.conceal()))
+    };
+
+    // a concealed seal the wallet doesn't know isn't the wallet's, even on its unspent UTXO
+    assert_eq!(is_ours_on(&send.unspent_outpoint, false), Some(false));
+
+    // an unspent UTXO of the wallet the operation doesn't spend is the wallet's
+    assert_eq!(is_ours_on(&send.unspent_outpoint, true), Some(true));
+
+    // an outpoint the operation spends isn't
+    assert_eq!(is_ours_on(&send.input_outpoint, true), Some(false));
+
+    // an outpoint spent by the first send isn't
+    assert_eq!(is_ours_on(&send.spent_outpoint, true), Some(false));
 }

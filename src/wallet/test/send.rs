@@ -5287,125 +5287,7 @@ fn send_to_oneself() {
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
-fn send_to_oneself_crash_dry_run() {
-    initialize();
-
-    let amount_1: u64 = 66;
-    let amount_2: u64 = 33;
-
-    // wallet
-    let mut party = get_funded_party!();
-
-    // issue
-    let asset = party.issue_asset_nia(None);
-
-    // self-send recipients
-    let receive_data_1 = party.blind_receive();
-    let receive_data_2 = party.witness_receive();
-    let recipient_map = HashMap::from([(
-        asset.asset_id.clone(),
-        vec![
-            Recipient {
-                assignment: Assignment::Fungible(amount_1),
-                recipient_id: receive_data_1.recipient_id.clone(),
-                public_key: Some(receive_data_1.public_key.clone()),
-                expiration_timestamp: Some(receive_data_1.expiration_timestamp),
-                encryption: Encryption::Optional,
-                witness_data: None,
-                transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
-            },
-            Recipient {
-                assignment: Assignment::Fungible(amount_2),
-                recipient_id: receive_data_2.recipient_id.clone(),
-                public_key: Some(receive_data_2.public_key.clone()),
-                expiration_timestamp: Some(receive_data_2.expiration_timestamp),
-                encryption: Encryption::Optional,
-                witness_data: Some(WitnessData {
-                    amount_sat: 1000,
-                    blinding: None,
-                }),
-                transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
-            },
-        ],
-    )]);
-
-    // send_begin with dry_run=true (matches the default send() path) to persists no transfer
-    let begin = party
-        .wallet
-        .send_begin(
-            party.online,
-            recipient_map.clone(),
-            false,
-            FEE_RATE,
-            MIN_CONFIRMATIONS,
-            default_send_expiration(),
-            Some(PROXY_ENDPOINT.clone()),
-            true,
-        )
-        .unwrap();
-    let signed_psbt = party.wallet.sign_psbt(begin.psbt, None).unwrap();
-
-    // first send_end "crashes" after posting the consignment but with no send transfer yet
-    println!("setting MOCK_SEND_END_CRASH");
-    MOCK_SEND_END_CRASH.replace(Some(()));
-    let crashed = party.wallet.send_end(party.online, signed_psbt.clone());
-    assert_matches!(crashed, Err(Error::Internal { .. }));
-
-    // check the send transfer was not persisted
-    let transfers = party.list_transfers(Some(&asset.asset_id));
-    assert_eq!(
-        transfers
-            .iter()
-            .filter(|t| t.kind == TransferKind::Send)
-            .count(),
-        0
-    );
-
-    // refreshing the incoming transfers accepts the (already posted) consignment and stamps
-    // the send txid onto them, so the receive transfers now share the send transaction's txid
-    party.wait_for_refresh_raw(None, Some(&[2, 3]));
-
-    // completing the send must still create the send transfers despite the receive transfers
-    // already carrying the same txid
-    let res = party.wallet.send_end(party.online, signed_psbt).unwrap();
-    assert!(!res.txid.is_empty());
-
-    let transfers = party.list_transfers(Some(&asset.asset_id));
-    assert_eq!(transfers.len(), 5);
-    assert_eq!(
-        transfers
-            .iter()
-            .filter(|t| t.kind == TransferKind::Issuance)
-            .count(),
-        1
-    );
-    assert_eq!(
-        transfers
-            .iter()
-            .filter(|t| t.kind == TransferKind::Send)
-            .count(),
-        2
-    );
-    assert_eq!(
-        transfers
-            .iter()
-            .filter(|t| t.kind == TransferKind::ReceiveBlind)
-            .count(),
-        1
-    );
-    assert_eq!(
-        transfers
-            .iter()
-            .filter(|t| t.kind == TransferKind::ReceiveWitness)
-            .count(),
-        1
-    );
-}
-
-#[cfg(feature = "electrum")]
-#[test]
-#[parallel]
-fn send_to_oneself_crash_no_dry_run() {
+fn send_to_oneself_crash() {
     initialize();
 
     let amount_1: u64 = 66;
@@ -5447,7 +5329,7 @@ fn send_to_oneself_crash_no_dry_run() {
         ],
     )]);
 
-    // send_begin with dry_run=false, so the send transfer is persisted with status Initiated
+    // send_begin persists the send transfer with status Initiated
     let begin = party
         .wallet
         .send_begin(
@@ -5499,18 +5381,20 @@ fn send_to_oneself_crash_no_dry_run() {
 
     let transfers = party.list_transfers(Some(&asset.asset_id));
     assert_eq!(transfers.len(), 5);
-    assert_eq!(
-        transfers
-            .iter()
-            .filter(|t| t.kind == TransferKind::Send)
-            .count(),
-        2
-    );
+    for (kind, count) in [
+        (TransferKind::Issuance, 1),
+        (TransferKind::Send, 2),
+        (TransferKind::ReceiveBlind, 1),
+        (TransferKind::ReceiveWitness, 1),
+    ] {
+        assert_eq!(transfers.iter().filter(|t| t.kind == kind).count(), count);
+    }
 }
 
-/// A send ended again (e.g. retried after a crash) is completed only while it's still in progress:
-/// one that has failed (which revoked its signed TX on the sender proxy) or already progressed must
-/// not be brought back to waiting for the counterparty nor have its status changed.
+/// A send ended again (e.g. retried after a crash) is completed only while it's still initiated:
+/// one that has been ended (waiting for the counterparty or already progressed) or has failed
+/// (which revoked its signed TX on the sender proxy) must not be ended again nor have its status
+/// changed.
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
@@ -5555,7 +5439,7 @@ fn send_end_after_fail_or_end() {
         party.wallet.sign_psbt(res.psbt, None).unwrap()
     };
 
-    // a failed send, whose signed TX has been revoked on the sender proxy, is not ended again
+    // an ended send (waiting for the counterparty) is not ended again
     let signed_psbt = begin(&mut party, &mut rcv_party, false);
     let res = party
         .wallet
@@ -5564,6 +5448,13 @@ fn send_end_after_fail_or_end() {
     assert!(
         party.check_test_transfer_status_sender(&res.txid, TransferStatus::WaitingCounterparty)
     );
+    let result = party.wallet.send_end(party.online, signed_psbt.clone());
+    assert_matches!(result, Err(Error::CannotEndTransfer { txid }) if txid == res.txid);
+    assert!(
+        party.check_test_transfer_status_sender(&res.txid, TransferStatus::WaitingCounterparty)
+    );
+
+    // a failed send, whose signed TX has been revoked on the sender proxy, is not ended again
     assert!(party.fail_transfers_single(res.batch_transfer_idx));
     assert!(party.check_test_transfer_status_sender(&res.txid, TransferStatus::Failed));
     let result = party.wallet.send_end(party.online, signed_psbt);
@@ -7649,7 +7540,8 @@ fn spend_witness_receive_utxo() {
 
     // sync DB TXOs for the receiver wallet
     party_2
-        .create_utxos_begin_result(false, None, None, FEE_RATE)
+        .wallet
+        .create_utxos_begin(party_2.online, false, None, None, FEE_RATE, false, true)
         .unwrap();
 
     // make sure the witness receive UTXO is available
@@ -12865,6 +12757,236 @@ fn hostile_sender_proxy_expiration() {
     assert_eq!(batch_transfer.broadcast_deadline, None);
 }
 
+/// A sender proxy releasing something other than the signed TX the recipient accepted (a malformed
+/// payload, another TX, or the expected TX with its witnesses stripped, encrypted with a key of
+/// the proxy) doesn't get it saved or broadcast: the recipient, having ACKed, keeps waiting for
+/// the expected TX, which it gets by polling the proxy once that releases it.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn hostile_sender_proxy_released_tx() {
+    initialize();
+
+    let amount: u64 = 66;
+
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+
+    let asset = party.issue_asset_nia(None);
+
+    let receive_data = rcv_party.blind_receive();
+
+    // the sender proxy starts by releasing a valid TX, encrypted with the sender's operation key
+    // and matching the hash it comes with, but not the one the consignment is anchored to
+    let release = Arc::new(std::sync::Mutex::new(HostileRelease::OtherTx));
+    let sender_seed = Arc::new(std::sync::OnceLock::new());
+    let (_server, _mock, sender_endpoint) = released_tx_proxy(
+        release.clone(),
+        &receive_data.public_key,
+        sender_seed.clone(),
+    );
+
+    let recipient_map = HashMap::from([(
+        asset.asset_id.clone(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(amount),
+            recipient_id: receive_data.recipient_id.clone(),
+            public_key: Some(receive_data.public_key.clone()),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
+            witness_data: None,
+            transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
+        }],
+    )]);
+    let txid = party
+        .wallet
+        .send(
+            party.online,
+            recipient_map,
+            false,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            Some(sender_endpoint),
+        )
+        .unwrap()
+        .txid;
+    assert!(!txid.is_empty());
+    let (_, _, sender_batch_transfer) = party.get_test_transfer_sender(&txid);
+    let operation_seed = sender_batch_transfer.operation_secret_key.unwrap();
+    sender_seed.set(operation_seed.try_into().unwrap()).unwrap();
+
+    // the recipient ACKs and ignores the released TX: nothing is saved or broadcast and the
+    // receive waits for the broadcast of the expected TX
+    MOCK_BROADCAST_FAILURES.replace(1);
+    let refresh_res = rcv_party.refresh_result(None, &[]).unwrap();
+    assert_eq!(MOCK_BROADCAST_FAILURES.take(), 1);
+    let refreshed = &refresh_res[&receive_data.batch_transfer_idx];
+    assert!(refreshed.failure.is_none(), "{:?}", refreshed.failure);
+    assert_eq!(
+        refreshed.updated_status,
+        Some(TransferStatus::WaitingBroadcast)
+    );
+    let batch_transfer = rcv_party.db_batch_transfer(receive_data.batch_transfer_idx);
+    assert_eq!(batch_transfer.txid, Some(txid.clone()));
+    let consignment_path = rcv_party.wallet.get_receive_consignment_path(
+        &rcv_party.get_test_transfer_recipient(&receive_data.recipient_id),
+    );
+    assert!(consignment_path.exists());
+    let signed_tx_path = consignment_path.with_file_name("rcv_signed.tx");
+    assert!(!signed_tx_path.exists());
+
+    // whatever the proxy releases in its place on later refreshes is ignored as well
+    for hostile_release in [
+        HostileRelease::InvalidBase64,
+        HostileRelease::InvalidCiphertext,
+        HostileRelease::InvalidHash,
+        HostileRelease::InvalidTx,
+        HostileRelease::OtherTx,
+        HostileRelease::StrippedWitnesses,
+    ] {
+        *release.lock().unwrap() = hostile_release;
+        MOCK_BROADCAST_FAILURES.replace(1);
+        let refresh_res = rcv_party.refresh_result(None, &[]).unwrap();
+        assert_eq!(MOCK_BROADCAST_FAILURES.take(), 1, "{hostile_release:?}");
+        let refreshed = &refresh_res[&receive_data.batch_transfer_idx];
+        assert!(
+            refreshed.failure.is_none(),
+            "{hostile_release:?}: {:?}",
+            refreshed.failure
+        );
+        assert!(refreshed.updated_status.is_none(), "{hostile_release:?}");
+        assert!(!signed_tx_path.exists(), "{hostile_release:?}");
+    }
+
+    // once the proxy releases the expected TX the recipient gets it by polling, saves it and
+    // broadcasts it
+    *release.lock().unwrap() = HostileRelease::Untouched;
+    let refresh_res = rcv_party.refresh_result(None, &[]).unwrap();
+    let refreshed = &refresh_res[&receive_data.batch_transfer_idx];
+    assert!(refreshed.failure.is_none(), "{:?}", refreshed.failure);
+    assert_eq!(
+        refreshed.updated_status,
+        Some(TransferStatus::WaitingConfirmations)
+    );
+    let saved_tx: bitcoin::Transaction =
+        bitcoin::consensus::deserialize(&fs::read(&signed_tx_path).unwrap()).unwrap();
+    assert_eq!(saved_tx.compute_txid().to_string(), txid);
+
+    // the sender has not refreshed since the send, so the TX that gets mined is the one the
+    // recipient broadcast
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingCounterparty));
+    mine(false);
+    rcv_party.wait_for_refresh(None);
+    assert!(
+        rcv_party.check_test_transfer_status_recipient(
+            &receive_data.recipient_id,
+            TransferStatus::Settled
+        )
+    );
+    // the sender sees the ACK and its TX on-chain, then settles
+    party.wait_for_refresh(Some(&asset.asset_id));
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingConfirmations));
+    party.wait_for_refresh(Some(&asset.asset_id));
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Settled));
+}
+
+/// The recipient of a donation whose sender proxy releases something other than its signed TX
+/// falls back to the one the consignment carries, broadcasting it instead of waiting for the
+/// sender to. Mining is stopped until the receive has been checked in status WaitingConfirmations.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn hostile_sender_proxy_released_tx_donation() {
+    initialize();
+
+    let amount: u64 = 66;
+
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+
+    let asset = party.issue_asset_nia(None);
+
+    let receive_data = rcv_party.blind_receive();
+
+    // a donation is not registered on the sender proxy, which releases a TX for it nonetheless
+    let release = Arc::new(std::sync::Mutex::new(HostileRelease::OtherTx));
+    let sender_seed = Arc::new(std::sync::OnceLock::new());
+    let (_server, _mock, sender_endpoint) = released_tx_proxy(
+        release.clone(),
+        &receive_data.public_key,
+        sender_seed.clone(),
+    );
+
+    let recipient_map = HashMap::from([(
+        asset.asset_id.clone(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(amount),
+            recipient_id: receive_data.recipient_id.clone(),
+            public_key: Some(receive_data.public_key.clone()),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
+            witness_data: None,
+            transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
+        }],
+    )]);
+    let guard = stop_mining();
+    let txid = party
+        .wallet
+        .send(
+            party.online,
+            recipient_map,
+            true,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            Some(sender_endpoint),
+        )
+        .unwrap()
+        .txid;
+    assert!(!txid.is_empty());
+    let (_, _, sender_batch_transfer) = party.get_test_transfer_sender(&txid);
+    let operation_seed = sender_batch_transfer.operation_secret_key.unwrap();
+    sender_seed.set(operation_seed.try_into().unwrap()).unwrap();
+
+    // the recipient ACKs, ignores the released TX and broadcasts the one in the consignment
+    // instead, which fails the refresh if it cannot be broadcast
+    MOCK_BROADCAST_FAILURES.replace(1);
+    let refresh_res = rcv_party.refresh_result(None, &[]).unwrap();
+    assert_eq!(MOCK_BROADCAST_FAILURES.take(), 0);
+    let refreshed = &refresh_res[&receive_data.batch_transfer_idx];
+    assert_matches!(refreshed.failure, Some(Error::FailedBroadcast { .. }));
+    assert!(refreshed.updated_status.is_none());
+
+    // the next refresh broadcasts it, with nothing saved from the proxy
+    let refresh_res = rcv_party.refresh_result(None, &[]).unwrap();
+    let refreshed = &refresh_res[&receive_data.batch_transfer_idx];
+    assert!(refreshed.failure.is_none(), "{:?}", refreshed.failure);
+    assert_eq!(
+        refreshed.updated_status,
+        Some(TransferStatus::WaitingConfirmations)
+    );
+    let signed_tx_path = rcv_party
+        .wallet
+        .get_receive_consignment_path(
+            &rcv_party.get_test_transfer_recipient(&receive_data.recipient_id),
+        )
+        .with_file_name("rcv_signed.tx");
+    assert!(!signed_tx_path.exists());
+
+    drop(guard);
+    mine(false);
+    rcv_party.wait_for_refresh(None);
+    party.wait_for_refresh(Some(&asset.asset_id));
+    assert!(
+        rcv_party.check_test_transfer_status_recipient(
+            &receive_data.recipient_id,
+            TransferStatus::Settled
+        )
+    );
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Settled));
+}
+
 /// A recipient that ACKed a transfer whose sender proxy returned a hostile operation expiration
 /// saves no broadcast deadline for it (see `hostile_sender_proxy_expiration`), so it keeps polling
 /// the sender proxy and fails the transfer once the proxy reports the operation expired, as the
@@ -14679,10 +14801,14 @@ fn send_post_error_is_unspent(outpoint: &Outpoint) -> bool {
     !miner_cli(&["gettxout", &outpoint.txid, &outpoint.vout.to_string()]).is_empty()
 }
 
+/// A send that was begun saving its transfer and then cancelled while being ended (its signed TX
+/// revoked on the sender proxy after a post error) can be failed, to spend its inputs again, also
+/// once the recipient has ACKed: the sender proxy then refuses to revoke the signed TX again, as
+/// if it had been released, while the recipient never obtained it.
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]
-fn send_post_error_revoked() {
+fn send_post_error_revoked_fail_after_ack() {
     initialize();
 
     let amount: u64 = 66;
@@ -14698,34 +14824,18 @@ fn send_post_error_revoked() {
     let recipient_map =
         send_post_error_recipient_map(&asset.asset_id, amount, &receive_data, &rcv_endpoint);
 
-    // the sender proxy revokes the signed TX before the recipient can ACK, so the send fails
-    // leaving nothing behind
-    let begin = party
-        .wallet
-        .send_begin(
-            party.online,
-            recipient_map,
-            false,
-            FEE_RATE,
-            MIN_CONFIRMATIONS,
-            default_send_expiration(),
-            Some(PROXY_ENDPOINT.clone()),
-            true,
-        )
-        .unwrap();
+    // the sender proxy revokes the signed TX before the recipient can ACK, so the send is
+    // cancelled, leaving the transfer saved when it began, which reserves its inputs
+    let begin = party.send_begin_result(&recipient_map).unwrap();
+    let batch_transfer_idx = begin.batch_transfer_idx.unwrap();
     let signed_psbt = party.wallet.sign_psbt(begin.psbt, None).unwrap();
+    let txid = psbt_txid(&signed_psbt);
     let result = party.wallet.send_end(party.online, signed_psbt.clone());
     assert_matches!(result, Err(Error::NoValidTransportEndpoint));
-
-    // the operation can no longer complete: ending it again tells that it was cancelled
-    let result = party.wallet.send_end(party.online, signed_psbt);
+    let result = party.wallet.send_end(party.online, signed_psbt.clone());
     assert_matches!(result, Err(Error::SendCancelled));
-    assert!(
-        party
-            .list_transfers(Some(&asset.asset_id))
-            .iter()
-            .all(|t| t.kind != TransferKind::Send)
-    );
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Initiated));
+    assert_eq!(party.get_asset_balance(&asset.asset_id).spendable, 0);
 
     // the recipient gets the consignment and ACKs, but can't obtain the signed TX
     rcv_party.wait_for_refresh(None);
@@ -14733,13 +14843,20 @@ fn send_post_error_revoked() {
         &receive_data.recipient_id,
         TransferStatus::WaitingBroadcast
     ));
+
+    // the sender fails the send it can no longer complete
+    assert!(party.fail_transfers_single(batch_transfer_idx));
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::Failed));
+    let result = party.wallet.send_end(party.online, signed_psbt);
+    assert_matches!(result, Err(Error::CannotEndTransfer { txid: t }) if t == txid);
+
+    // the recipient still can't obtain the signed TX, so the inputs are unspent and the sender
+    // can spend its whole balance again
     rcv_party.refresh_result(None, &[]).unwrap();
     assert!(rcv_party.check_test_transfer_status_recipient(
         &receive_data.recipient_id,
         TransferStatus::WaitingBroadcast
     ));
-
-    // the inputs are unspent and the sender can still spend its whole balance
     assert!(send_post_error_is_unspent(&issue_outpoint));
     assert_eq!(
         party.get_asset_balance(&asset.asset_id),
@@ -14749,6 +14866,80 @@ fn send_post_error_revoked() {
             spendable: AMOUNT,
         }
     );
+}
+
+/// A send saved as waiting for the counterparty, as a recipient may have its consignment, is not
+/// ended again: a post error at a later attempt to end it would have the sender proxy revoke the
+/// signed TX of a send that can still complete. The recipient then ACKs, obtains the signed TX and
+/// broadcasts it.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn send_post_error_saved_not_ended_again() {
+    initialize();
+
+    let amount: u64 = 66;
+
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+    let asset = party.issue_asset_nia(None);
+
+    // the recipient proxy stores the consignment, then answers the post with an error, while the
+    // sender proxy fails to revoke the signed TX at first
+    let (_rcv_server, _rcv_mock, rcv_endpoint) = proxy_failing("consignment.post", true, -32000);
+    let clean_failing = Arc::new(AtomicBool::new(true));
+    let (_snd_server, _snd_mock, snd_endpoint) =
+        proxy_failing_while("ack.clean", false, -32000, clean_failing.clone());
+    let receive_data = rcv_party.blind_receive_with_endpoints(None, vec![rcv_endpoint.clone()]);
+    let signed_psbt = send_post_error_begin(
+        &mut party,
+        &asset.asset_id,
+        amount,
+        &receive_data,
+        &rcv_endpoint,
+        &snd_endpoint,
+    );
+    let txid = psbt_txid(&signed_psbt);
+
+    // the recipient may obtain the signed TX, so the send is saved
+    party
+        .wallet
+        .send_end(party.online, signed_psbt.clone())
+        .unwrap();
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingCounterparty));
+
+    // the send is not ended again, so the signed TX is not revoked, even if the sender proxy would
+    // now revoke it
+    clean_failing.store(false, Ordering::Relaxed);
+    let result = party.wallet.send_end(party.online, signed_psbt);
+    assert_matches!(result, Err(Error::CannotEndTransfer { txid: t }) if t == txid);
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingCounterparty));
+
+    // the recipient gets the consignment, ACKs, obtains the TX and broadcasts it
+    rcv_party.wait_for_refresh(None);
+    assert!(rcv_party.check_test_transfer_status_recipient(
+        &receive_data.recipient_id,
+        TransferStatus::WaitingConfirmations
+    ));
+    mine(false);
+    rcv_party.wait_for_transfer_status_recipient(
+        None,
+        &receive_data.recipient_id,
+        TransferStatus::Settled,
+    );
+
+    // the sender tracks the transfer and its change
+    party.wait_for_transfer_status_sender(None, &txid, TransferStatus::Settled);
+    let change = AMOUNT - amount;
+    assert_eq!(
+        party.get_asset_balance(&asset.asset_id),
+        Balance {
+            settled: change,
+            future: change,
+            spendable: change,
+        }
+    );
+    assert_eq!(rcv_party.get_asset_balance(&asset.asset_id).settled, amount);
 }
 
 #[cfg(feature = "electrum")]
@@ -15035,6 +15226,18 @@ fn send_post_error_donation_refused_but_stored() {
     assert_eq!(rcv_party.get_asset_balance(&asset.asset_id).settled, amount);
 }
 
+// check that the send the wallet has begun is still to be ended, returning the index of its batch
+// transfer
+#[cfg(feature = "electrum")]
+fn send_post_error_initiated(party: &mut SinglesigParty, asset_id: &str) -> i32 {
+    let transfers = party.list_transfers(Some(asset_id));
+    let mut sends = transfers.iter().filter(|t| t.kind == TransferKind::Send);
+    let send = sends.next().unwrap();
+    assert_eq!(send.status, TransferStatus::Initiated);
+    assert!(sends.next().is_none());
+    send.batch_transfer_idx
+}
+
 // begin a send to the recipient of the given invoice through the given transport endpoint, with
 // the given sender proxy, returning the signed PSBT to end it with
 #[cfg(feature = "electrum")]
@@ -15058,7 +15261,7 @@ fn send_post_error_begin(
             MIN_CONFIRMATIONS,
             default_send_expiration(),
             Some(sender_transport_endpoint.to_string()),
-            true,
+            false,
         )
         .unwrap();
     party.wallet.sign_psbt(begin.psbt, None).unwrap()
@@ -15091,7 +15294,7 @@ fn send_post_error_unreachable_revoked() {
     relay.stop();
 
     // the recipient proxy cannot be reached, so the send fails: the sender proxy revokes the
-    // signed TX, leaving nothing behind but the mark that the send was cancelled
+    // signed TX and the send is marked as cancelled
     let result = party.wallet.send_end(party.online, signed_psbt.clone());
     assert_matches!(result, Err(Error::Proxy { .. }));
     let txid = Psbt::from_str(&signed_psbt)
@@ -15115,15 +15318,12 @@ fn send_post_error_unreachable_revoked() {
     let result = party.wallet.send_end(party.online, signed_psbt);
     assert_matches!(result, Err(Error::SendCancelled));
     assert!(send_cancelled_file.exists());
-    assert!(
-        party
-            .list_transfers(Some(&asset.asset_id))
-            .iter()
-            .all(|t| t.kind != TransferKind::Send)
-    );
+    let batch_transfer_idx = send_post_error_initiated(&mut party, &asset.asset_id);
 
-    // the inputs are unspent and the sender can still spend its whole balance
+    // the inputs are unspent and the sender can spend its whole balance again once it fails the
+    // send it has begun
     assert!(send_post_error_is_unspent(&issue_outpoint));
+    assert!(party.fail_transfers_single(batch_transfer_idx));
     assert_eq!(
         party.get_asset_balance(&asset.asset_id),
         Balance {
@@ -15182,7 +15382,7 @@ fn send_post_error_unreachable_revoked_expired() {
             MIN_CONFIRMATIONS,
             expiration as u64,
             Some(PROXY_ENDPOINT.clone()),
-            true,
+            false,
         )
         .unwrap();
     let signed_psbt = party.wallet.sign_psbt(begin.psbt, None).unwrap();
@@ -15194,17 +15394,12 @@ fn send_post_error_unreachable_revoked_expired() {
     assert_matches!(result, Err(Error::Proxy { .. }));
 
     // once the operation has expired the sender proxy no longer tells that its signed TX was
-    // revoked, but ending the send again still tells that it was cancelled, saving nothing
+    // revoked, but ending the send again still tells that it was cancelled, leaving it as begun
     let sleep_secs = std::cmp::max(expiration + 1 - now().unix_timestamp(), 0) as u64;
     std::thread::sleep(Duration::from_secs(sleep_secs));
     let result = party.wallet.send_end(party.online, signed_psbt);
     assert_matches!(result, Err(Error::SendCancelled));
-    assert!(
-        party
-            .list_transfers(Some(&asset.asset_id))
-            .iter()
-            .all(|t| t.kind != TransferKind::Send)
-    );
+    send_post_error_initiated(&mut party, &asset.asset_id);
 }
 
 #[cfg(feature = "electrum")]
@@ -15231,17 +15426,12 @@ fn send_post_error_unreachable_released() {
         &PROXY_ENDPOINT,
     );
 
-    // a first attempt to end the send "crashes" after posting the consignment, saving nothing
+    // a first attempt to end the send "crashes" after posting the consignment, leaving it as begun
     println!("setting MOCK_SEND_END_CRASH");
     MOCK_SEND_END_CRASH.replace(Some(()));
     let crashed = party.wallet.send_end(party.online, signed_psbt.clone());
     assert_matches!(crashed, Err(Error::Internal { .. }));
-    assert!(
-        party
-            .list_transfers(Some(&asset.asset_id))
-            .iter()
-            .all(|t| t.kind != TransferKind::Send)
-    );
+    send_post_error_initiated(&mut party, &asset.asset_id);
 
     // the recipient gets the consignment and ACKs, so the sender proxy releases the signed TX
     rcv_party.wait_for_refresh(None);
@@ -15296,17 +15486,12 @@ fn send_post_error_unreachable_not_revoked() {
         &snd_endpoint,
     );
 
-    // a first attempt to end the send "crashes" after posting the consignment, saving nothing
+    // a first attempt to end the send "crashes" after posting the consignment, leaving it as begun
     println!("setting MOCK_SEND_END_CRASH");
     MOCK_SEND_END_CRASH.replace(Some(()));
     let crashed = party.wallet.send_end(party.online, signed_psbt.clone());
     assert_matches!(crashed, Err(Error::Internal { .. }));
-    assert!(
-        party
-            .list_transfers(Some(&asset.asset_id))
-            .iter()
-            .all(|t| t.kind != TransferKind::Send)
-    );
+    send_post_error_initiated(&mut party, &asset.asset_id);
 
     // the recipient proxy can no longer be reached when ending the send again and whether the
     // signed TX has been released is not known, but the recipient may have the consignment from
@@ -15344,4 +15529,116 @@ fn send_post_error_unreachable_not_revoked() {
         }
     );
     assert_eq!(rcv_party.get_asset_balance(&asset.asset_id).settled, amount);
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn recipient_amount_overflow() {
+    initialize();
+    let mut party = get_funded_party!();
+    let mut rcv_party = get_funded_party!();
+    let asset = party.issue_asset_ifa(Some(&[1]), Some(&[1]), None);
+    let recipients = [rcv_party.blind_receive(), rcv_party.blind_receive()];
+
+    for assignments in [
+        [Assignment::Fungible as fn(u64) -> Assignment; 2],
+        [Assignment::InflationRight as fn(u64) -> Assignment; 2],
+        [Assignment::Fungible, Assignment::InflationRight],
+    ] {
+        for (amounts, overflow) in [
+            ([u64::MAX - 1, 1], false),
+            ([u64::MAX, 1], true),
+            ([u64::MAX, u64::MAX], true),
+        ] {
+            let recipient_map = HashMap::from([(
+                asset.asset_id.clone(),
+                recipients
+                    .iter()
+                    .zip(amounts.into_iter().zip(assignments))
+                    .map(|(recipient, (amount, assignment))| {
+                        blind_recipient(recipient, assignment(amount))
+                    })
+                    .collect(),
+            )]);
+            let result = party.send_begin_result(&recipient_map);
+            if overflow {
+                assert_matches!(result, Err(Error::InvalidRecipientData { details }) if details == "total recipient amount exceeds u64::MAX");
+                let result = party.send_result(&recipient_map);
+                assert_matches!(result, Err(Error::InvalidRecipientData { .. }));
+            } else {
+                // a representable total passes validation and reaches input selection
+                assert_matches!(result, Err(Error::InsufficientAssignments { .. }));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn reject_list_insufficient_assignments_near_maximum() {
+    initialize();
+    let mut rcv_party = get_funded_party!();
+
+    for (assignment, ty, list_name) in [
+        (
+            Assignment::Fungible as fn(u64) -> Assignment,
+            OS_ASSET,
+            "send_overflow_fungible.list",
+        ),
+        (
+            Assignment::InflationRight,
+            OS_INFLATION,
+            "send_overflow_inflation.list",
+        ),
+    ] {
+        let mut party = get_funded_party!();
+        write_opouts_to_reject_list(list_name, &[]);
+        let amounts = [10, u64::MAX - 11];
+        let (fungible, inflation): (&[u64], &[u64]) = if ty == OS_ASSET {
+            (&amounts, &[1])
+        } else {
+            (&[1], &amounts)
+        };
+        let asset = party.issue_asset_ifa(
+            Some(fungible),
+            Some(inflation),
+            Some(format!("http://localhost:8140/lists/{list_name}")),
+        );
+        let rejected = party
+            .extract_opouts_by_utxo(&asset.asset_id)
+            .into_iter()
+            .flat_map(|(_, opouts)| opouts)
+            .find_map(|(opout, state)| {
+                (opout.ty == ty
+                    && matches!(state, AllocatedState::Amount(amt) if amt.as_u64() == 10))
+                .then_some(opout)
+            })
+            .unwrap();
+        write_opouts_to_reject_list(list_name, &[rejected.to_string()]);
+
+        let receive_data = rcv_party.blind_receive();
+        let mut recipient_map = HashMap::from([(
+            asset.asset_id.clone(),
+            vec![blind_recipient(&receive_data, assignment(u64::MAX - 5))],
+        )]);
+        let available = AssignmentsCollection {
+            fungible: if ty == OS_ASSET { u64::MAX - 11 } else { 1 },
+            inflation: if ty == OS_INFLATION { u64::MAX - 11 } else { 1 },
+            ..Default::default()
+        };
+        // the rejected 10 would overflow the inflated need (MAX - 5 + 10)
+        for result in [
+            party.send_begin_result(&recipient_map).map(|_| ()),
+            party.send_result(&recipient_map).map(|_| ()),
+        ] {
+            assert_matches!(result, Err(Error::InsufficientAssignments { asset_id, available: a })
+                if asset_id == asset.asset_id && a == available);
+        }
+
+        // enough usable holdings still allow selection to retry past the rejected allocation
+        recipient_map.get_mut(&asset.asset_id).unwrap()[0].assignment = assignment(u64::MAX - 11);
+        party.send_begin_result(&recipient_map).unwrap();
+    }
 }

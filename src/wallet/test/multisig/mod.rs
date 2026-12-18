@@ -8,6 +8,226 @@ use utils::*;
 #[test]
 #[parallel]
 #[serial(hub)]
+fn threshold_one() {
+    initialize();
+    for (threshold_colored, threshold_vanilla) in [(1, 1), (1, 2), (2, 1)] {
+        run_threshold_one(threshold_colored, threshold_vanilla);
+    }
+}
+
+#[cfg(feature = "electrum")]
+fn approve_threshold_operation<'a, H>(
+    operation_idx: i32,
+    threshold: u8,
+    initiator: &mut MultisigParty<'a>,
+    other: &mut MultisigParty<'a>,
+) where
+    H: OperationHandler,
+    H::Details: Sanitizable,
+{
+    assert_eq!(initiator.get_op(operation_idx).threshold, Some(threshold));
+    // At threshold 1, the other cosigner only syncs the completed operation.
+    let (mut ackers, mut others) = if threshold == 1 {
+        (vec![initiator], vec![other])
+    } else {
+        (vec![initiator, other], vec![])
+    };
+    operation_complete::<H>(operation_idx, &mut ackers, &mut [], &mut others, true);
+}
+
+#[cfg(feature = "electrum")]
+fn run_threshold_one(threshold_colored: u8, threshold_vanilla: u8) {
+    println!("threshold_colored={threshold_colored}, threshold_vanilla={threshold_vanilla}");
+    op_counter_reset();
+
+    let bitcoin_network = BitcoinNetwork::Regtest;
+    let random_str: String = rand::rng()
+        .sample_iter(&Alphanumeric)
+        .take(6)
+        .map(char::from)
+        .collect();
+    let wlt_1_keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
+    let wlt_2_keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
+    let cosigners = vec![
+        Cosigner::from_keys(&wlt_1_keys, None),
+        Cosigner::from_keys(&wlt_2_keys, None),
+    ];
+    let cosigner_xpubs: Vec<String> = cosigners
+        .iter()
+        .map(|c| c.account_xpub_colored.clone())
+        .collect();
+    let root_key = PrivateKey::new();
+    let cosigner_tokens: Vec<String> = cosigner_xpubs
+        .iter()
+        .map(|xpub| create_token(&root_key, Role::Cosigner(xpub.clone()), None))
+        .collect();
+    write_hub_config(
+        &cosigner_xpubs,
+        threshold_colored,
+        threshold_vanilla,
+        root_key.public().to_bytes_hex(),
+        None,
+    );
+    restart_multisig_hub();
+
+    let multisig_wlt_keys = MultisigKeys::new(cosigners, threshold_colored, threshold_vanilla);
+    let mut wlt_1_multisig = get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_1"));
+    let wlt_1_multisig_online = ms_go_online(&mut wlt_1_multisig, &cosigner_tokens[0]);
+    let mut wlt_2_multisig = get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_2"));
+    let wlt_2_multisig_online = ms_go_online(&mut wlt_2_multisig, &cosigner_tokens[1]);
+    let wlt_1_singlesig = get_test_wallet_with_keys(&wlt_1_keys);
+    let wlt_2_singlesig = get_test_wallet_with_keys(&wlt_2_keys);
+    let mut wlt_1 = ms_party!(
+        &wlt_1_singlesig,
+        &mut wlt_1_multisig,
+        wlt_1_multisig_online,
+        &cosigner_xpubs[0]
+    );
+    let mut wlt_2 = ms_party!(
+        &wlt_2_singlesig,
+        &mut wlt_2_multisig,
+        wlt_2_multisig_online,
+        &cosigner_xpubs[1]
+    );
+
+    send_sats_to_address(wlt_1.get_address(), Some(30_000));
+    mine(false);
+
+    // UTXO creation requires the vanilla threshold, independently of the colored one.
+    let op_init = wlt_1.create_utxos_init(false, None, None, FEE_RATE);
+    approve_threshold_operation::<CreateUtxosHandler>(
+        op_init.operation_idx,
+        threshold_vanilla,
+        &mut wlt_1,
+        &mut wlt_2,
+    );
+    check_last_transaction(
+        &mut [&mut wlt_1, &mut wlt_2],
+        &op_init.psbt,
+        &TransactionType::CreateUtxos,
+    );
+    mine(false);
+
+    let IssuedAsset::Ifa(asset) = issue_asset(
+        &mut wlt_1,
+        &mut [&mut wlt_2],
+        AssetSchema::Ifa,
+        Some(&[AMOUNT_SMALL]),
+        Some(&[AMOUNT_INFLATION]),
+    ) else {
+        unreachable!()
+    };
+    // Burning requires the colored threshold, independently of the vanilla one.
+    let op_init = wlt_2.burn_init(&asset.asset_id, 1, None);
+    approve_threshold_operation::<BurnHandler>(
+        op_init.operation_idx,
+        threshold_colored,
+        &mut wlt_2,
+        &mut wlt_1,
+    );
+    settle_transfer(
+        &mut [&mut wlt_1, &mut wlt_2],
+        &mut [] as &mut [&mut MultisigParty],
+        Some(&asset.asset_id),
+        None,
+        Some(&op_init.psbt),
+        false,
+    );
+    let remaining = AMOUNT_SMALL - 1;
+    check_asset_balance(
+        &[&wlt_1, &wlt_2],
+        &asset.asset_id,
+        (remaining, remaining, remaining),
+    );
+
+    let mut receiver = get_funded_party!();
+
+    // Sending BTC uses the vanilla threshold.
+    let amount_sat = 1000;
+    let op_init = wlt_1.send_btc_init(&receiver.get_address(), amount_sat);
+    approve_threshold_operation::<SendBtcHandler>(
+        op_init.operation_idx,
+        threshold_vanilla,
+        &mut wlt_1,
+        &mut wlt_2,
+    );
+    check_last_transaction(
+        &mut [&mut wlt_1, &mut wlt_2],
+        &op_init.psbt,
+        &TransactionType::SendBtc,
+    );
+    let txid = Psbt::from_str(&op_init.psbt)
+        .unwrap()
+        .get_txid()
+        .to_string();
+    mine_tx(&txid);
+    let transactions = receiver.list_transactions_with_sync();
+    let received = transactions.iter().find(|tx| tx.txid == txid).unwrap();
+    assert_eq!(received.received, amount_sat);
+    assert!(received.confirmation_time.is_some());
+
+    // Sending RGB uses the colored threshold, including consignment posting at threshold 1.
+    let receive_data = receiver.blind_receive();
+    let amount = 2;
+    let recipient_map = HashMap::from([(
+        asset.asset_id.clone(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(amount),
+            recipient_id: receive_data.recipient_id,
+            public_key: Some(receive_data.public_key),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
+            witness_data: None,
+            transport_endpoints: TRANSPORT_ENDPOINTS.clone(),
+        }],
+    )]);
+    let op_init = wlt_2.send_init(recipient_map);
+    approve_threshold_operation::<SendRgbHandler>(
+        op_init.operation_idx,
+        threshold_colored,
+        &mut wlt_2,
+        &mut wlt_1,
+    );
+    settle_transfer(
+        &mut [&mut wlt_1, &mut wlt_2],
+        &mut [&mut receiver],
+        Some(&asset.asset_id),
+        None,
+        Some(&op_init.psbt),
+        true,
+    );
+    check_last_transaction(
+        &mut [&mut wlt_1, &mut wlt_2],
+        &op_init.psbt,
+        &TransactionType::RgbSend,
+    );
+    check_transfer_status(
+        &[&wlt_1, &wlt_2],
+        &[Some(&asset.asset_id)],
+        None,
+        None,
+        TransferStatus::Settled,
+    );
+    check_transfer_status(
+        &[&receiver],
+        &[Some(&asset.asset_id)],
+        None,
+        None,
+        TransferStatus::Settled,
+    );
+    let remaining = remaining - amount;
+    check_asset_balance(
+        &[&wlt_1, &wlt_2],
+        &asset.asset_id,
+        (remaining, remaining, remaining),
+    );
+    check_asset_balance(&[&receiver], &asset.asset_id, (amount, amount, amount));
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+#[serial(hub)]
 fn success() {
     initialize();
     op_counter_reset();
@@ -41,19 +261,19 @@ fn success() {
 
     // biscuit token setup
     // - roots
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     // - cosigners
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
     }
     // - watch-only
-    let wo_token = create_token(&root_keypair, Role::WatchOnly, None);
+    let wo_token = create_token(&root_key, Role::WatchOnly, None);
 
     // hub setup
     write_hub_config(
@@ -1081,19 +1301,19 @@ fn fail() {
 
     // biscuit token setup
     // - roots
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     // - cosigners
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
     }
     // - watch-only
-    let wo_token = create_token(&root_keypair, Role::WatchOnly, None);
+    let wo_token = create_token(&root_key, Role::WatchOnly, None);
 
     // hub setup
     write_hub_config(
@@ -1296,7 +1516,7 @@ fn fail() {
     let mut wlt_badtoken_multisig =
         get_test_ms_wallet(&multisig_wlt_keys, format!("{random_str}_badtoken"));
     let expired_token = create_token(
-        &root_keypair,
+        &root_key,
         Role::Cosigner(cosigner_xpubs[0].clone()),
         Some(SystemTime::now() - Duration::from_secs(1)),
     );
@@ -1311,7 +1531,7 @@ fn fail() {
     // token for cosigner not in hub config
     let wlt_badtoken_keys = generate_keys(bitcoin_network, WitnessVersion::Taproot);
     let invalid_cosigner_token = create_token(
-        &root_keypair,
+        &root_key,
         Role::Cosigner(wlt_badtoken_keys.account_xpub_colored),
         None,
     );
@@ -1319,11 +1539,7 @@ fn fail() {
     assert_matches!(err, Error::MultisigHubService { details: d } if d == "Missing or invalid credentials");
 
     // token with no xpub nor role
-    let invalid_token = biscuit!("")
-        .build(&root_keypair)
-        .unwrap()
-        .to_base64()
-        .unwrap();
+    let invalid_token = biscuit!("").build(&root_key).unwrap().to_base64().unwrap();
     let err = ms_go_online_res(&mut wlt_badtoken_multisig, &invalid_token).unwrap_err();
     assert_matches!(err, Error::MultisigHubService { details: d } if d == "Missing or invalid credentials");
 
@@ -1533,7 +1749,7 @@ fn offline() {
 
     let result = wallet.issue_asset_ifa(
         fake_online,
-        "T".into(),
+        Some("T".into()),
         "n".into(),
         0,
         vec![1],
@@ -1621,12 +1837,12 @@ fn send_to_oneself() {
         .collect();
 
     // biscuit token setup
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
@@ -1805,17 +2021,37 @@ fn send_to_oneself() {
     // no blocks until the receive transfers have been checked in status WaitingConfirmations
     let guard = stop_mining();
     let op_init_rgb = wlt_1.send_init(recipient_map);
-    operation_complete::<SendRgbHandler>(
+    let send_txid = psbt_txid(&op_init_rgb.psbt);
+    // send_init calls send_begin with dry_run=true, which saves no send transfers: each party
+    // saves them when it executes the approved operation
+    operation_complete_with_hook::<SendRgbHandler>(
         op_init_rgb.operation_idx,
         &mut [&mut wlt_1, &mut wlt_2],
         &mut [],
         &mut [&mut wlt_3],
         true,
+        |ackers, _, others| {
+            // the last acker has executed the operation, posting the consignment: the parties
+            // that are still to execute it accept the consignment when refreshing, which sets
+            // the send txid on their receive transfers before their send transfers are saved
+            let check_receive_only = |party: &mut MultisigParty| {
+                party.refresh_result(None, &[]).unwrap();
+                let batch_transfers = party.db_batch_transfers_filtered(&send_txid);
+                assert_eq!(batch_transfers.len(), 2);
+                assert!(batch_transfers.iter().all(|bt| bt.incoming));
+            };
+            check_receive_only(ackers[0]);
+            check_receive_only(others[0]);
+        },
     );
+    // each party has saved the send transfers, alongside the receive ones with the same txid
+    for party in [&wlt_1, &wlt_2, &wlt_3] {
+        let batch_transfers = party.db_batch_transfers_filtered(&send_txid);
+        assert_eq!(batch_transfers.iter().filter(|bt| bt.incoming).count(), 2);
+        assert_eq!(batch_transfers.iter().filter(|bt| !bt.incoming).count(), 1);
+    }
     // operation_complete calls refresh for all parties (via sync_with_hub),
     // so the receive transfers are now in WaitingConfirmations status
-    //
-    // send_init calls send_begin with dry_run=true so there are no send transfers yet
     check_transfer_status(
         &[&wlt_1, &wlt_2, &wlt_3],
         &[Some(&nia_asset.asset_id)],
@@ -1912,12 +2148,12 @@ fn send_post_error() {
         .collect();
 
     // biscuit token setup
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
@@ -2110,17 +2346,17 @@ fn mint_refused() {
         .collect();
 
     // biscuit token setup
-    let root_keypair = KeyPair::new();
-    let root_public_key = root_keypair.public();
+    let root_key = PrivateKey::new();
+    let root_public_key = root_key.public();
     let mut cosigner_tokens = vec![];
     for cosigner_xpub in &cosigner_xpubs {
         cosigner_tokens.push(create_token(
-            &root_keypair,
+            &root_key,
             Role::Cosigner(cosigner_xpub.clone()),
             None,
         ));
     }
-    let wo_token = create_token(&root_keypair, Role::WatchOnly, None);
+    let wo_token = create_token(&root_key, Role::WatchOnly, None);
 
     // hub setup
     write_hub_config(

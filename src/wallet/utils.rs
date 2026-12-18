@@ -532,6 +532,12 @@ pub(crate) fn hash_bytes_hex(data: &[u8]) -> String {
     hex::encode(hash_bytes(data))
 }
 
+/// Whether the given string is a hex-encoded (lowercase) SHA-256 digest, so also a safe file name.
+#[cfg(feature = "_online")]
+pub(crate) fn is_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Remove the RGB data (operations, consumers and commitment data) from the given PSBT, once they
 /// are committed: the commitment is in its TX and the operations are in the fascia, so they aren't
 /// needed to sign it and broadcast its TX, and, spending UTXOs with many allocations, they could
@@ -571,15 +577,21 @@ pub(crate) fn check_psbt_parsable(psbt: &Psbt) -> Result<(), Error> {
         })
 }
 
+/// The serialization of a fascia, as it's saved to its file.
+#[cfg(any(feature = "_online", feature = "rgb_fs_store_migration"))]
+pub(crate) fn fascia_to_bytes(fascia: &Fascia) -> Result<Vec<u8>, Error> {
+    Ok(fascia
+        .to_strict_serialized::<FASCIA_MAX_LEN>()
+        .map_err(|e| Error::Internal {
+            details: format!("cannot serialize fascia: {e}"),
+        })?
+        .release())
+}
+
 /// Write a fascia file atomically, so a crash mid-write cannot leave a torn one behind.
 #[cfg(any(feature = "_online", feature = "rgb_fs_store_migration"))]
 pub(crate) fn write_fascia(path: &Path, fascia: &Fascia) -> Result<(), Error> {
-    let bytes = fascia
-        .to_strict_serialized::<FASCIA_MAX_LEN>()
-        .map_err(|e| Error::Internal {
-            details: format!("cannot serialize fascia {}: {e}", path.display()),
-        })?;
-    atomic_write(path, &bytes)
+    atomic_write(path, &fascia_to_bytes(fascia)?)
 }
 
 pub(crate) fn hash_file(path: &Path) -> Result<String, Error> {
@@ -714,7 +726,6 @@ impl<'txn> RgbStock<'txn> {
 
     /// The assignments on the given outpoints of every contract assigning state there, in a
     /// single store query
-    #[cfg(feature = "_online")]
     pub(crate) fn assignments_by_contract(
         &self,
         outpoints: impl IntoIterator<Item = impl Into<OutPoint>>,
